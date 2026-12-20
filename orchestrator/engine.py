@@ -412,21 +412,28 @@ class OrchestratorEngine:
         3. Caps working-memory noise at min(72% of num_ctx, 26,000 tokens) while ALWAYS preserving system + user."""
         trimmed = [dict(m) for m in messages]
 
-        # Pass 0 (Always-on Context Hygiene): deduplicate stale run_command & duplicate read_file outputs
+        # Pass 0 (Always-on Context Hygiene): deduplicate stale run_command & stale read_file outputs
         seen_run_cmd = False
-        seen_read_paths: set[str] = set()
+        seen_file_paths: set[str] = set()
         for idx in range(len(trimmed) - 1, 1, -1):
             m = trimmed[idx]
             if m.get("role") != "tool":
                 continue
             raw_content = str(m.get("content") or "")
-            if len(raw_content) <= 300:
-                continue
             try:
                 parsed = json.loads(raw_content)
             except Exception:
                 continue
             if not isinstance(parsed, dict):
+                continue
+
+            # If a newer write_file or edit_file modified this path, any older read_file of it is stale!
+            if parsed.get("status") == "ok" and parsed.get("path") and "content" not in parsed:
+                pkey = str(parsed["path"]).replace("\\", "/").lstrip("/").lower()
+                seen_file_paths.add(pkey)
+                continue
+
+            if len(raw_content) <= 300:
                 continue
 
             # Keep only the most recent run_command output in full
@@ -441,19 +448,19 @@ class OrchestratorEngine:
                     )
                 else:
                     seen_run_cmd = True
-            # Keep only the most recent read_file output per file path
+            # Keep only the most recent read_file output per file path (and drop reads older than an edit/write)
             elif "path" in parsed and "content" in parsed:
                 pkey = str(parsed["path"]).replace("\\", "/").lstrip("/").lower()
-                if pkey in seen_read_paths:
+                if pkey in seen_file_paths:
                     m["content"] = json.dumps(
                         {
                             "path": parsed["path"],
                             "status": "superseded",
-                            "note": "Superseded by a newer read/edit of this file below.",
+                            "note": "Superseded by a newer read/edit/write of this file below.",
                         }
                     )
                 else:
-                    seen_read_paths.add(pkey)
+                    seen_file_paths.add(pkey)
 
         # Effective sharp-reasoning working budget (prevents 35K+ token context rot even when num_ctx=128K)
         budget = max(2048, min(int(num_ctx * 0.72), 26_000))
