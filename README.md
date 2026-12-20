@@ -19,8 +19,10 @@ flowchart LR
 
 ## Features
 
-- **Per-Role Local Model & Context Limit (`num_ctx`) Control**: Assign any locally installed Ollama model to each role, set custom context limits (`4K`–`128K` presets or custom values), temperature, `keep_alive`, and optional custom system prompts.
-- **Real-Time Streaming & Telemetry**: Full token-by-token streaming with collapsible thinking/reasoning blocks, live `tok/s` readout & sparkline, context window usage bar, TTFT, elapsed time, and VRAM model-loading status.
+- **Native Ollama Tool Calling & 3-Strike Fallback**: Every role uses strict native Ollama tool calling (`set_plan_overview`, `add_design_task`, `finalize_design_plan`, `write_file`, `read_file`, `search_in_files`, `list_project_files`, `submit_task_deliverable`, `submit_qa_verdict`, `submit_design_review`). If a model fails tool calling 3 times, the harness automatically switches to a fallback model to complete that step.
+- **Self-Correcting Local LLM Harness**: Built-in real-time verbatim repetition-loop breaker, automatic context-window budget trimming (preserving `system` + `user` messages), `read_file` path-suggestion hints, and automatic VRAM model unloading between role switches (dual-GPU friendly).
+- **Per-Role Local Model & Context Limit (`num_ctx`) Control**: Assign any locally installed Ollama model to each role, set custom context limits (`4K`–`256K` presets or custom values), temperature, `keep_alive`, and optional custom system prompts.
+- **Full Real-Time Streaming & Telemetry**: Always-visible live **Thinking / Reasoning** stream, live output & tool console (with `Ctrl+A` / `Ctrl+C` and one-click Copy buttons), rolling `tok/s` readout & sparkline, context window usage bar, TTFT, elapsed time, and VRAM status.
 - **Visual Pipeline & Task Tracker**: Animated 4-node workflow bar showing active models and loop counters (`Cycle`, `Task`, `Engineer ↔ QA Loop`), paired with the Director's interactive task plan sidebar.
 - **Project Folder Creation & Direct Disk Writes**: Browse or create a target project folder (with native Windows OS folder picker), automatically write generated files safely inside it, and inspect them in the live **Project Files** explorer.
 - **Engineer ↔ QA Revision Diffs**: Color-coded unified diffs across iterations and macro cycles alongside the QA feedback that triggered each revision.

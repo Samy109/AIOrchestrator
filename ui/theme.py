@@ -90,6 +90,16 @@ STUDIO_CSS = """
     vertical-align: middle;
     animation: cursorBlink 0.9s infinite;
   }
+  .stream-cursor-think {
+    display: inline-block;
+    width: 7px;
+    height: 13px;
+    background: #f59e0b;
+    border-radius: 2px;
+    margin-left: 4px;
+    vertical-align: middle;
+    animation: cursorBlink 0.9s infinite;
+  }
 
   /* Markdown polish */
   .studio-markdown {
@@ -140,6 +150,17 @@ STUDIO_CSS = """
   .diff-add { background: rgba(16, 185, 129, 0.14); color: #10b981; }
   .diff-del { background: rgba(244, 63, 94, 0.14); color: #f43f5e; }
   .diff-hunk { background: rgba(59, 130, 246, 0.12); color: #3b82f6; font-weight: 600; }
+
+  .console-selectable {
+    user-select: text !important;
+    -webkit-user-select: text !important;
+    cursor: text;
+    outline: none;
+  }
+  .console-selectable:focus {
+    box-shadow: inset 0 0 0 1px rgba(6, 182, 212, 0.45);
+    border-radius: 10px;
+  }
 
   /* Subtle scrollbars */
   ::-webkit-scrollbar { width: 7px; height: 7px; }

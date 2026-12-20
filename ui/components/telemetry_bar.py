@@ -48,11 +48,15 @@ class TelemetryBar:
             "loading_model": ("Loading Model into VRAM...", "#a855f7"),
             "thinking": ("Reasoning / Thinking...", "#f59e0b"),
             "generating": ("Streaming Tokens", "#10b981"),
+            "calling_tool": (f"Tool: {t.active_tool or 'calling...'}", "#06b6d4"),
+            "fallback_switch": (f"Fallback → {t.active_model}", "#f97316"),
             "paused": ("Paused", "#f59e0b"),
             "completed": ("Complete", "#10b981"),
             "error": ("Error", "#f43f5e"),
         }
         phase_label, phase_color = phase_map.get(t.phase, (t.phase.title(), "#64748b"))
+        if t.tool_strikes > 0 and t.phase not in ("idle", "completed", "error"):
+            phase_label = f"{phase_label} (Tool Strike {t.tool_strikes})"
 
         ctx_used = t.prompt_tokens + t.completion_tokens
         ctx_limit = max(t.num_ctx, 1)

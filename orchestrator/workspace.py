@@ -71,7 +71,7 @@ class WorkspaceManager:
         target.write_text(content, encoding="utf-8")
         return target.relative_to(self.root).as_posix()
 
-    def list_files(self, max_files: int = 250) -> list[dict[str, str | int]]:
+    def list_files(self, max_files: int = 500) -> list[dict[str, str | int]]:
         """List files inside the project folder (skipping hidden/venv/node_modules)."""
         if not self.root or not self.root.exists():
             return []
@@ -96,6 +96,25 @@ class WorkspaceManager:
                     continue
         return results
 
+    def file_exists(self, relative_path: str) -> bool:
+        try:
+            target = self._safe_resolve(relative_path)
+            return target.exists() and target.is_file()
+        except Exception:
+            return False
+
+    def find_similar_paths(self, query_path: str, limit: int = 5) -> list[str]:
+        """Suggest matching relative paths when an agent passes a basename instead of a full path."""
+        needle = query_path.strip().replace("\\", "/").lstrip("/").lower()
+        if not needle:
+            return []
+        matches = [
+            str(f["path"])
+            for f in self.list_files(max_files=500)
+            if str(f["path"]).lower().endswith(f"/{needle}") or needle in str(f["path"]).lower()
+        ]
+        return matches[:limit]
+
     def read_file(self, relative_path: str, max_chars: int = 120_000) -> str:
         target = self._safe_resolve(relative_path)
         if not target.exists() or not target.is_file():
@@ -105,7 +124,26 @@ class WorkspaceManager:
             return text[:max_chars] + "\n\n... [truncated]"
         return text
 
-    def tree_summary(self, max_files: int = 60) -> str:
+    def search_in_files(self, query: str, max_matches: int = 40) -> list[dict[str, str | int]]:
+        """Case-insensitive text search across project files for cross-module contract verification."""
+        if not self.root or not self.root.exists() or not query.strip():
+            return []
+        needle = query.strip().lower()
+        matches: list[dict[str, str | int]] = []
+        for f in self.list_files(max_files=500):
+            rel = str(f["path"])
+            try:
+                text = self.read_file(rel, max_chars=200_000)
+            except Exception:
+                continue
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                if needle in line.lower():
+                    matches.append({"path": rel, "line": lineno, "text": line.strip()[:220]})
+                    if len(matches) >= max_matches:
+                        return matches
+        return matches
+
+    def tree_summary(self, max_files: int = 200) -> str:
         files = self.list_files(max_files=max_files)
         if not files:
             return "(empty project folder)"

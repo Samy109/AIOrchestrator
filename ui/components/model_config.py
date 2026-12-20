@@ -34,6 +34,9 @@ class ModelConfigDialog:
         self.url_input = None
         self.max_qa_input = None
         self.max_cycles_input = None
+        self.max_tool_failures_input = None
+        self.fallback_model_select = None
+        self.unload_switch = None
         self.write_disk_switch = None
         self.status_label = None
         self.roles_container = None
@@ -84,41 +87,71 @@ class ModelConfigDialog:
             with ui.scroll_area().classes("w-full h-[380px] pr-2 mb-3"):
                 self.roles_container = ui.column().classes("w-full gap-3")
 
-            # Loop & Disk Settings
-            with ui.row().classes("w-full items-center justify-between studio-card-elevated px-4 py-2.5 mb-4 flex-wrap gap-4"):
-                with ui.row().classes("items-center gap-4 flex-wrap"):
-                    self.max_qa_input = (
-                        ui.number(
-                            label="Max Engineer↔QA Loops",
-                            value=self.config.max_qa_loops,
-                            min=1,
-                            max=15,
-                            step=1,
+            # Loop, Tool-Calling Fallback & Disk Settings
+            with ui.column().classes("w-full studio-card-elevated px-4 py-3 mb-4 gap-3"):
+                with ui.row().classes("w-full items-center gap-3 flex-wrap"):
+                    fb_init_opts = {"": "Auto-pick another installed model"}
+                    if self.config.fallback_model:
+                        fb_init_opts[self.config.fallback_model] = self.config.fallback_model
+                    self.fallback_model_select = (
+                        ui.select(
+                            options=fb_init_opts,
+                            value=self.config.fallback_model or "",
+                            label="Tool-Calling Fallback Model (after 3 failures)",
                         )
-                        .classes("w-40")
+                        .classes("flex-1 min-w-[260px]")
                         .props("outlined dense")
                     )
-                    self.max_cycles_input = (
+                    self.max_tool_failures_input = (
                         ui.number(
-                            label="Max Review→Director Cycles",
-                            value=self.config.max_macro_cycles,
+                            label="Tool Fails Before Switch",
+                            value=self.config.max_tool_failures,
                             min=1,
                             max=10,
                             step=1,
                         )
-                        .classes("w-48")
+                        .classes("w-44 font-mono")
                         .props("outlined dense")
                     )
-                self.write_disk_switch = ui.switch(
-                    "Write generated files directly to project folder",
-                    value=self.config.write_files_to_disk,
-                )
-                with ui.row().classes("items-center gap-2"):
-                    ui.icon("volume_up", size="18px").classes("text-studio-muted")
-                    ui.label("Chime Vol").classes("text-xs text-studio-muted")
-                    self.volume_slider = ui.slider(
-                        min=0.05, max=0.6, step=0.05, value=self.config.audio_volume
-                    ).classes("w-24")
+
+                with ui.row().classes("w-full items-center justify-between flex-wrap gap-4"):
+                    with ui.row().classes("items-center gap-4 flex-wrap"):
+                        self.max_qa_input = (
+                            ui.number(
+                                label="Max Engineer↔QA Loops",
+                                value=self.config.max_qa_loops,
+                                min=1,
+                                max=15,
+                                step=1,
+                            )
+                            .classes("w-40")
+                            .props("outlined dense")
+                        )
+                        self.max_cycles_input = (
+                            ui.number(
+                                label="Max Review→Director Cycles",
+                                value=self.config.max_macro_cycles,
+                                min=1,
+                                max=10,
+                                step=1,
+                            )
+                            .classes("w-48")
+                            .props("outlined dense")
+                        )
+                    self.write_disk_switch = ui.switch(
+                        "Write generated files directly to project folder",
+                        value=self.config.write_files_to_disk,
+                    )
+                    self.unload_switch = ui.switch(
+                        "Unload previous model from VRAM on switch",
+                        value=self.config.unload_on_model_switch,
+                    )
+                    with ui.row().classes("items-center gap-2"):
+                        ui.icon("volume_up", size="18px").classes("text-studio-muted")
+                        ui.label("Chime Vol").classes("text-xs text-studio-muted")
+                        self.volume_slider = ui.slider(
+                            min=0.05, max=0.6, step=0.05, value=self.config.audio_volume
+                        ).classes("w-24")
 
             with ui.row().classes("w-full items-center justify-end gap-2"):
                 ui.button("Cancel", on_click=self.dialog.close).props("flat")
@@ -186,6 +219,14 @@ class ModelConfigDialog:
         self._role_max_ctx_labels.clear()
 
         opts = self._model_options()
+
+        if self.fallback_model_select is not None:
+            fb_opts = {"": "Auto-pick another installed model", **opts}
+            if self.config.fallback_model and self.config.fallback_model not in fb_opts:
+                fb_opts[self.config.fallback_model] = self.config.fallback_model
+            self.fallback_model_select.options = fb_opts
+            self.fallback_model_select.value = self.config.fallback_model or ""
+            self.fallback_model_select.update()
 
         with self.roles_container:
             for role in (AgentRole.DIRECTOR, AgentRole.ENGINEER, AgentRole.QA, AgentRole.REVIEW):
@@ -279,7 +320,13 @@ class ModelConfigDialog:
         self.config.ollama_url = (self.url_input.value or "http://localhost:11434").strip()
         self.config.max_qa_loops = max(1, int(self.max_qa_input.value or 5))
         self.config.max_macro_cycles = max(1, int(self.max_cycles_input.value or 3))
+        if self.max_tool_failures_input is not None:
+            self.config.max_tool_failures = max(1, int(self.max_tool_failures_input.value or 3))
+        if self.fallback_model_select is not None:
+            self.config.fallback_model = str(self.fallback_model_select.value or "")
         self.config.write_files_to_disk = bool(self.write_disk_switch.value)
+        if self.unload_switch is not None:
+            self.config.unload_on_model_switch = bool(self.unload_switch.value)
         if self.volume_slider is not None and self.volume_slider.value is not None:
             self.config.audio_volume = float(self.volume_slider.value)
 

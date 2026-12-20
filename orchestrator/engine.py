@@ -1,16 +1,19 @@
-"""Async 4-agent orchestration engine (Director -> Engineer <-> QA -> Final Design Review)."""
+"""Async 4-agent orchestration engine with native Ollama tool calling & 3-strike model fallback."""
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
-from typing import Awaitable, Callable, Optional
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Optional
 
 from .models import (
     AgentRole,
     DesignPlan,
     DesignTask,
     FeedEntry,
+    FileArtifact,
     OrchestratorConfig,
     QAVerdict,
     ReviewVerdict,
@@ -21,12 +24,12 @@ from .models import (
     TelemetrySnapshot,
     utc_now_iso,
 )
-from .ollama_client import OllamaClient, StreamMetrics
-from .parser import (
-    extract_file_artifacts,
-    parse_design_plan,
-    parse_qa_verdict,
-    parse_review_verdict,
+from .ollama_client import (
+    OllamaClient,
+    RepetitionLoopError,
+    StreamMetrics,
+    ToolCallStreamError,
+    ToolsNotSupportedError,
 )
 from .prompts import (
     DIRECTOR_SYSTEM,
@@ -39,9 +42,80 @@ from .prompts import (
     build_review_prompt,
 )
 from .storage import save_run
+from .tools import ROLE_COMPLETION_TOOL, ROLE_TOOLS
 from .workspace import WorkspaceManager
 
 EventCallback = Callable[[str, dict], Awaitable[None] | None]
+
+
+@dataclass
+class RoleTurnResult:
+    metrics: StreamMetrics
+    model_used: str
+    fallback_from: str = ""
+    completion_args: Optional[dict[str, Any]] = None
+    built_plan: Optional[DesignPlan] = None
+    written_artifacts: list[FileArtifact] = field(default_factory=list)
+    tool_log: list[str] = field(default_factory=list)
+
+
+def _plan_from_tool_args(args: dict[str, Any], cycle: int) -> Optional[DesignPlan]:
+    raw_tasks = args.get("tasks")
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+        return None
+    tasks: list[DesignTask] = []
+    for idx, raw_t in enumerate(raw_tasks, start=1):
+        if not isinstance(raw_t, dict):
+            continue
+        tasks.append(
+            DesignTask(
+                id=str(raw_t.get("id") or f"T{idx}"),
+                title=str(raw_t.get("title") or f"Task {idx}"),
+                description=str(raw_t.get("description") or ""),
+                acceptance_criteria=[
+                    str(c) for c in (raw_t.get("acceptance_criteria") or []) if str(c).strip()
+                ],
+                target_files=[
+                    str(f).strip() for f in (raw_t.get("target_files") or []) if str(f).strip()
+                ],
+            )
+        )
+    if not tasks:
+        return None
+    return DesignPlan(
+        title=str(args.get("title") or "Design Plan"),
+        summary=str(args.get("summary") or ""),
+        architecture=str(args.get("architecture") or ""),
+        tasks=tasks,
+        cycle=cycle,
+    )
+
+
+def _qa_from_tool_args(args: dict[str, Any], iteration: int) -> QAVerdict:
+    passed = bool(args.get("passed"))
+    score = int(args.get("score", 90 if passed else 55) or 0)
+    return QAVerdict(
+        passed=passed,
+        score=max(0, min(100, score)),
+        summary=str(args.get("summary") or ("QA Passed" if passed else "QA Failed")),
+        issues=[str(i) for i in (args.get("issues") or []) if str(i).strip()],
+        fix_instructions=str(args.get("fix_instructions") or ""),
+        iteration=iteration,
+    )
+
+
+def _review_from_tool_args(args: dict[str, Any], cycle: int) -> ReviewVerdict:
+    approved = bool(args.get("approved"))
+    score = int(args.get("score", 92 if approved else 60) or 0)
+    return ReviewVerdict(
+        approved=approved,
+        score=max(0, min(100, score)),
+        summary=str(args.get("summary") or ("Design Approved" if approved else "Revisions Required")),
+        critical_gaps=[str(g) for g in (args.get("critical_gaps") or []) if str(g).strip()],
+        affected_task_ids=[str(a) for a in (args.get("affected_task_ids") or []) if str(a).strip()],
+        revision_instructions=str(args.get("revision_instructions") or ""),
+        cycle=cycle,
+    )
 
 
 def build_assembled_markdown(state: RunState) -> str:
@@ -93,7 +167,7 @@ def build_assembled_markdown(state: RunState) -> str:
 
 
 class OrchestratorEngine:
-    """Runs the 4-agent loop asynchronously with pause, resume, stop, and live telemetry."""
+    """Runs the 4-agent loop asynchronously with native tool calling & 3-strike model fallback."""
 
     def __init__(
         self,
@@ -234,24 +308,114 @@ class OrchestratorEngine:
         if self._cancel_event.is_set():
             raise asyncio.CancelledError("Run stopped by user")
 
-    async def _invoke_role(
+    async def _select_fallback_model(self, exclude: set[str]) -> Optional[str]:
+        """Pick an alternate model when a model fails tool calling 3 times."""
+        # 1. Explicit user-configured fallback model
+        fb = (self.config.fallback_model or "").strip()
+        if fb and fb not in exclude:
+            return fb
+
+        # 2. Other role models configured in the team
+        for r in (AgentRole.ENGINEER, AgentRole.DIRECTOR, AgentRole.REVIEW, AgentRole.QA):
+            candidate = (self.config.roles[r].model or "").strip()
+            if candidate and candidate not in exclude:
+                return candidate
+
+        # 3. Any other locally installed model in Ollama
+        try:
+            installed = await self.ollama.list_models(include_context=False)
+            for m in installed:
+                if m.name and m.name not in exclude:
+                    return m.name
+        except Exception:
+            pass
+        return None
+
+    async def _append_stream_note(self, line: str) -> None:
+        if self.state.live_stream_text and not self.state.live_stream_text.endswith("\n"):
+            self.state.live_stream_text += "\n"
+        self.state.live_stream_text += f"{line}\n"
+        await self._emit("token", {"phase": self.state.telemetry.phase})
+
+    @staticmethod
+    def _estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
+        total_chars = 0
+        for m in messages:
+            total_chars += len(str(m.get("content") or ""))
+            if m.get("tool_calls"):
+                total_chars += len(json.dumps(m["tool_calls"]))
+        return total_chars // 3
+
+    def _trim_messages_to_budget(self, messages: list[dict[str, Any]], num_ctx: int) -> list[dict[str, Any]]:
+        """Keep messages safely under 72% of num_ctx while ALWAYS preserving system + user messages.
+        Prevents Ollama from truncating the initial user message (which causes Qwen 'no user query found')."""
+        budget = max(2048, int(num_ctx * 0.72))
+        if self._estimate_messages_tokens(messages) <= budget:
+            return messages
+
+        # Pass 1: Compact older large tool outputs (e.g. read_file results older than the last 4 messages)
+        trimmed = [dict(m) for m in messages]
+        for idx in range(2, max(2, len(trimmed) - 4)):
+            m = trimmed[idx]
+            if m.get("role") == "tool" and len(str(m.get("content") or "")) > 800:
+                m["content"] = json.dumps(
+                    {"status": "compacted", "note": "Earlier tool output compacted to fit context; call read_file again if needed."}
+                )
+
+        if self._estimate_messages_tokens(trimmed) <= budget:
+            return trimmed
+
+        # Pass 2: Drop oldest middle turns (after system[0] and user[1]) while keeping the latest 6 messages
+        while len(trimmed) > 8 and self._estimate_messages_tokens(trimmed) > budget:
+            trimmed.pop(2)
+            # If we popped an assistant message, also pop any immediately following orphaned tool messages
+            while len(trimmed) > 8 and trimmed[2].get("role") == "tool":
+                trimmed.pop(2)
+
+        return trimmed
+
+    async def _invoke_role_with_tools(
         self,
         role: AgentRole,
         default_system: str,
         user_prompt: str,
         stream_title: str,
-    ) -> StreamMetrics:
+    ) -> RoleTurnResult:
+        """Run an agent turn with native Ollama tool calling and automatic 3-strike model fallback."""
         await self._check_gates()
 
         rc = self.config.roles[role]
         system_prompt = rc.system_prompt_override.strip() or default_system
+        tools = ROLE_TOOLS[role]
+        allowed_tool_names = {t["function"]["name"] for t in tools}
+        required_tool = ROLE_COMPLETION_TOOL[role]
+        max_failures = max(1, int(self.config.max_tool_failures or 3))
+
+        current_model = rc.model
+        original_model = rc.model
+        fallback_from = ""
+        tried_models: set[str] = {current_model}
+
+        written_artifacts: dict[str, FileArtifact] = {}
+        plan_draft: Optional[DesignPlan] = (
+            DesignPlan(cycle=self.state.macro_cycle) if role == AgentRole.DIRECTOR else None
+        )
+        tool_log: list[str] = []
+        completion_args: Optional[dict[str, Any]] = None
+
+        agg_metrics = StreamMetrics()
+        all_content_parts: list[str] = []
+        all_thinking_parts: list[str] = []
 
         self.state.active_role = role
         self.state.live_stream_title = stream_title
         self.state.live_stream_text = ""
         self.state.live_thinking_text = ""
         self.state.telemetry.active_role = role
-        self.state.telemetry.active_model = rc.model
+        self.state.telemetry.active_model = current_model
+        self.state.telemetry.fallback_from_model = ""
+        self.state.telemetry.tool_strikes = 0
+        self.state.telemetry.active_tool = ""
         self.state.telemetry.num_ctx = rc.num_ctx
         self.state.telemetry.phase = "loading_model"
         self.state.telemetry.tokens_per_sec = 0.0
@@ -260,64 +424,467 @@ class OrchestratorEngine:
         self.state.updated_at = utc_now_iso()
         await self._emit("state")
 
-        async def on_token(
-            delta_content: str,
-            delta_thinking: str,
-            live_tps: float,
-            token_count: int,
-            phase: str,
-        ) -> None:
-            if delta_content:
-                self.state.live_stream_text += delta_content
-            if delta_thinking:
-                self.state.live_thinking_text += delta_thinking
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
 
-            now = time.perf_counter()
-            self.state.telemetry.phase = phase
-            self.state.telemetry.tokens_per_sec = round(live_tps, 1)
-            self.state.telemetry.completion_tokens = token_count
-            self.state.telemetry.elapsed_sec = round(now - self._run_start_time, 1)
+        consecutive_failures = 0
+        max_total_turns = 40
 
-            if live_tps > 0 and (now - self._last_tps_sample_time) >= 0.45:
-                self._last_tps_sample_time = now
-                self.state.telemetry.tps_history.append(round(live_tps, 1))
-                if len(self.state.telemetry.tps_history) > 48:
+        for _turn in range(max_total_turns):
+            await self._check_gates()
+
+            self.state.telemetry.active_model = current_model
+            self.state.telemetry.active_tool = ""
+            self.state.telemetry.phase = "loading_model"
+            await self._emit("state")
+
+            if self.config.unload_on_model_switch:
+                unloaded = await self.ollama.unload_other_models(current_model)
+                if unloaded:
+                    await self._append_stream_note(
+                        f"[VRAM] Unloaded {', '.join(unloaded)} before loading {current_model}"
+                    )
+
+            async def on_token(
+                delta_content: str,
+                delta_thinking: str,
+                live_tps: float,
+                token_count: int,
+                phase: str,
+            ) -> None:
+                if delta_content:
+                    self.state.live_stream_text += delta_content
+                if delta_thinking:
+                    self.state.live_thinking_text += delta_thinking
+
+                now = time.perf_counter()
+                self.state.telemetry.phase = phase
+                self.state.telemetry.tokens_per_sec = round(live_tps, 1)
+                self.state.telemetry.completion_tokens = agg_metrics.completion_tokens + token_count
+                self.state.telemetry.elapsed_sec = round(now - self._run_start_time, 1)
+
+                if live_tps > 0 and (now - self._last_tps_sample_time) >= 0.45:
+                    self._last_tps_sample_time = now
+                    self.state.telemetry.tps_history.append(round(live_tps, 1))
+                    if len(self.state.telemetry.tps_history) > 48:
+                        self.state.telemetry.tps_history = self.state.telemetry.tps_history[-48:]
+
+                await self._emit("token", {"phase": phase})
+
+            try:
+                safe_messages = self._trim_messages_to_budget(messages, rc.num_ctx)
+                # Slightly raise temperature on retry strikes to break deterministic loops
+                effective_temp = min(0.85, rc.temperature + (consecutive_failures * 0.12))
+                step_metrics = await self.ollama.stream_chat(
+                    model=current_model,
+                    messages=safe_messages,
+                    tools=tools,
+                    num_ctx=rc.num_ctx,
+                    temperature=effective_temp,
+                    keep_alive=rc.keep_alive,
+                    on_token=on_token,
+                    cancel_event=self._cancel_event,
+                )
+            except RepetitionLoopError as rle:
+                consecutive_failures += 1
+                self.state.telemetry.tool_strikes = consecutive_failures
+                await self._append_stream_note(
+                    f"\n[Loop Detected · Strike {consecutive_failures}/{max_failures}] {rle} Breaking loop and retrying..."
+                )
+                self.state.live_thinking_text = ""
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"STOP REPEATING YOURSELF (Attempt {consecutive_failures}/{max_failures}). "
+                            f"Do NOT overthink. Make your decision concisely and immediately invoke `{required_tool}` via tool calling."
+                        ),
+                    }
+                )
+                step_metrics = StreamMetrics()
+            except ToolsNotSupportedError as tnse:
+                consecutive_failures = max_failures
+                self.state.telemetry.tool_strikes = consecutive_failures
+                await self._append_stream_note(
+                    f"\n[Tool Error] {current_model} does not support native tool calling ({tnse})."
+                )
+                step_metrics = StreamMetrics()
+            except ToolCallStreamError as tcse:
+                consecutive_failures += 1
+                self.state.telemetry.tool_strikes = consecutive_failures
+                await self._append_stream_note(
+                    f"\n[Tool Strike {consecutive_failures}/{max_failures}] {current_model} emitted malformed tool-call JSON: {tcse}"
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"TOOL CALL FAILED (Attempt {consecutive_failures}/{max_failures}): "
+                            f"Ollama rejected your tool call because the JSON arguments were malformed ({tcse}). "
+                            f"Emit ONLY ONE tool call in this turn (do not batch multiple tool calls together) "
+                            f"with clean, strictly valid UTF-8 JSON arguments."
+                        ),
+                    }
+                )
+                step_metrics = StreamMetrics()
+            else:
+                # Aggregate telemetry from this turn
+                agg_metrics.prompt_tokens = step_metrics.prompt_tokens
+                agg_metrics.completion_tokens += step_metrics.completion_tokens
+                agg_metrics.tokens_per_sec = step_metrics.tokens_per_sec
+                agg_metrics.ttft_ms = step_metrics.ttft_ms
+                agg_metrics.load_duration_ms = step_metrics.load_duration_ms
+                agg_metrics.elapsed_sec += step_metrics.elapsed_sec
+                if step_metrics.content:
+                    all_content_parts.append(step_metrics.content)
+                if step_metrics.thinking:
+                    all_thinking_parts.append(step_metrics.thinking)
+
+                self.state.telemetry.prompt_tokens = step_metrics.prompt_tokens
+                self.state.telemetry.completion_tokens = agg_metrics.completion_tokens
+                self.state.telemetry.total_prompt_tokens += step_metrics.prompt_tokens
+                self.state.telemetry.total_completion_tokens += step_metrics.completion_tokens
+                self.state.telemetry.tokens_per_sec = round(step_metrics.tokens_per_sec, 1)
+                self.state.telemetry.ttft_ms = round(step_metrics.ttft_ms, 0)
+                self.state.telemetry.elapsed_sec = round(time.perf_counter() - self._run_start_time, 1)
+                if step_metrics.tokens_per_sec > 0:
+                    self.state.telemetry.tps_history.append(round(step_metrics.tokens_per_sec, 1))
                     self.state.telemetry.tps_history = self.state.telemetry.tps_history[-48:]
 
-            await self._emit("token", {"phase": phase})
+                if step_metrics.tool_calls:
+                    # Keep exact assistant tool_calls intact (never replace content with placeholder strings
+                    # that the model could mimic in subsequent write_file calls).
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": step_metrics.content or "",
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": tc.name,
+                                        "arguments": tc.arguments,
+                                    }
+                                }
+                                for tc in step_metrics.tool_calls
+                            ],
+                        }
+                    )
 
-        metrics = await self.ollama.stream_chat(
-            model=rc.model,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            num_ctx=rc.num_ctx,
-            temperature=rc.temperature,
-            keep_alive=rc.keep_alive,
-            on_token=on_token,
-            cancel_event=self._cancel_event,
+                    any_valid_call = False
+                    for tc in step_metrics.tool_calls:
+                        self.state.telemetry.phase = "calling_tool"
+                        self.state.telemetry.active_tool = tc.name or "unknown"
+                        await self._emit("token", {"phase": "calling_tool"})
+
+                        if tc.parse_error or tc.name not in allowed_tool_names:
+                            consecutive_failures += 1
+                            self.state.telemetry.tool_strikes = consecutive_failures
+                            err_detail = tc.parse_error or f"Unknown tool '{tc.name}'. Allowed: {sorted(allowed_tool_names)}"
+                            await self._append_stream_note(
+                                f"\n[Tool Strike {consecutive_failures}/{max_failures}] {current_model}: {err_detail}"
+                            )
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "content": json.dumps({"error": err_detail}),
+                                }
+                            )
+                            continue
+
+                        # Execute valid tool call
+                        tool_result, is_err, is_complete = await self._execute_tool(
+                            tc.name,
+                            tc.arguments,
+                            required_tool,
+                            written_artifacts,
+                            plan_draft,
+                            tool_log,
+                        )
+                        if is_err:
+                            consecutive_failures += 1
+                            self.state.telemetry.tool_strikes = consecutive_failures
+                            await self._append_stream_note(
+                                f"\n[Tool Strike {consecutive_failures}/{max_failures}] {tc.name}: {tool_result}"
+                            )
+                        else:
+                            any_valid_call = True
+                            consecutive_failures = 0
+                            self.state.telemetry.tool_strikes = 0
+
+                        messages.append({"role": "tool", "content": tool_result})
+
+                        if is_complete and not is_err:
+                            completion_args = tc.arguments
+                            break
+
+                    if completion_args is not None:
+                        break
+                    if any_valid_call:
+                        continue
+                else:
+                    # Model failed to invoke any tool
+                    consecutive_failures += 1
+                    self.state.telemetry.tool_strikes = consecutive_failures
+                    await self._append_stream_note(
+                        f"\n[Tool Strike {consecutive_failures}/{max_failures}] {current_model} did not call tool '{required_tool}'."
+                    )
+                    messages.append({"role": "assistant", "content": step_metrics.content or ""})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"TOOL CALL REQUIRED (Attempt {consecutive_failures}/{max_failures}): "
+                                f"You responded with plain text instead of calling a tool. "
+                                f"You MUST invoke `{required_tool}` via native tool calling right now."
+                            ),
+                        }
+                    )
+
+            # Check 3-strike fallback trigger
+            if consecutive_failures >= max_failures:
+                next_model = await self._select_fallback_model(exclude=tried_models)
+                if next_model:
+                    prev_model = current_model
+                    fallback_from = original_model
+                    current_model = next_model
+                    tried_models.add(current_model)
+                    consecutive_failures = 0
+
+                    self.state.telemetry.fallback_from_model = prev_model
+                    self.state.telemetry.active_model = current_model
+                    self.state.telemetry.tool_strikes = 0
+                    self.state.telemetry.phase = "fallback_switch"
+                    note = (
+                        f"\n⚡ [FALLBACK SWITCH] {prev_model} failed tool calling {max_failures}x — "
+                        f"switching to {current_model} to complete this step.\n"
+                    )
+                    await self._append_stream_note(note)
+                    tool_log.append(f"Fallback: {prev_model} -> {current_model}")
+                    self.state.feed.insert(
+                        0,
+                        FeedEntry(
+                            id=uuid.uuid4().hex[:10],
+                            role=role,
+                            model=current_model,
+                            title=f"Tool-Call Fallback: {prev_model} → {current_model}",
+                            summary=f"{prev_model} failed tool calling {max_failures} times; {current_model} took over.",
+                            content=note.strip(),
+                            cycle=self.state.macro_cycle,
+                            task_id=self.state.active_task_id,
+                            verdict="FALLBACK",
+                        ),
+                    )
+                    await self._emit("chime", {"sound": "qa_failed"})
+                    await self._emit("state")
+
+                    # Reset conversation cleanly for the fallback model (preserving written files context)
+                    already_written = (
+                        f"\n\nFiles already written during this step: {', '.join(written_artifacts.keys())}"
+                        if written_artifacts
+                        else ""
+                    )
+                    messages = [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt + already_written},
+                    ]
+                    continue
+                else:
+                    raise RuntimeError(
+                        f"Tool calling failed: '{current_model}' failed to invoke required tool "
+                        f"'{required_tool}' {max_failures} times, and no other fallback model is available."
+                    )
+
+        if completion_args is None:
+            raise RuntimeError(
+                f"Tool calling failed: '{current_model}' did not invoke required tool '{required_tool}' "
+                f"within {max_total_turns} turns."
+            )
+
+        self.state.telemetry.active_tool = ""
+        self.state.updated_at = utc_now_iso()
+        agg_metrics.content = "\n\n".join(p for p in all_content_parts if p.strip())
+        agg_metrics.thinking = "\n\n".join(p for p in all_thinking_parts if p.strip())
+
+        return RoleTurnResult(
+            metrics=agg_metrics,
+            model_used=current_model,
+            fallback_from=fallback_from,
+            completion_args=completion_args,
+            built_plan=plan_draft,
+            written_artifacts=list(written_artifacts.values()),
+            tool_log=tool_log,
         )
 
-        # Finalize telemetry for this step
-        self.state.telemetry.prompt_tokens = metrics.prompt_tokens
-        self.state.telemetry.completion_tokens = metrics.completion_tokens
-        self.state.telemetry.total_prompt_tokens += metrics.prompt_tokens
-        self.state.telemetry.total_completion_tokens += metrics.completion_tokens
-        self.state.telemetry.tokens_per_sec = round(metrics.tokens_per_sec, 1)
-        self.state.telemetry.ttft_ms = round(metrics.ttft_ms, 0)
-        self.state.telemetry.load_duration_ms = round(metrics.load_duration_ms, 0)
-        self.state.telemetry.elapsed_sec = round(time.perf_counter() - self._run_start_time, 1)
-        if metrics.tokens_per_sec > 0:
-            self.state.telemetry.tps_history.append(round(metrics.tokens_per_sec, 1))
-            self.state.telemetry.tps_history = self.state.telemetry.tps_history[-48:]
-        self.state.updated_at = utc_now_iso()
-        return metrics
+    async def _execute_tool(
+        self,
+        name: str,
+        args: dict[str, Any],
+        required_tool: str,
+        written_artifacts: dict[str, FileArtifact],
+        plan_draft: Optional[DesignPlan],
+        tool_log: list[str],
+    ) -> tuple[str, bool, bool]:
+        """Execute a tool call. Returns (result_json, is_error, is_completion_tool)."""
+        if name == "list_project_files":
+            files = self.workspace.list_files()
+            tool_log.append(f"list_project_files() -> {len(files)} file(s)")
+            await self._append_stream_note(f"\n[Tool] list_project_files() → {len(files)} file(s)")
+            return json.dumps({"files": files}), False, False
+
+        if name == "read_file":
+            rel = str(args.get("path") or "").strip()
+            if not rel:
+                return json.dumps({"error": "Missing required argument 'path'"}), True, False
+            if not self.workspace.file_exists(rel):
+                suggestions = self.workspace.find_similar_paths(rel)
+                hint = f" Did you mean: {suggestions}?" if suggestions else ""
+                err_msg = f"File not found: '{rel}'.{hint}"
+                await self._append_stream_note(f"\n[Tool] read_file('{rel}') → not found{hint}")
+                return json.dumps({"error": err_msg, "suggestions": suggestions}), False, False
+            try:
+                content = self.workspace.read_file(rel)
+                tool_log.append(f"read_file({rel}) -> {len(content)} chars")
+                await self._append_stream_note(f"\n[Tool] read_file('{rel}') → {len(content):,} chars")
+                return json.dumps({"path": rel, "content": content}), False, False
+            except Exception as exc:
+                return json.dumps({"error": str(exc)}), True, False
+
+        if name == "search_in_files":
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return json.dumps({"error": "Missing required argument 'query'"}), True, False
+            matches = self.workspace.search_in_files(query)
+            tool_log.append(f"search_in_files({query}) -> {len(matches)} match(es)")
+            await self._append_stream_note(f"\n[Tool] search_in_files('{query}') → {len(matches)} match(es)")
+            return json.dumps({"query": query, "matches": matches}), False, False
+
+        if name == "write_file":
+            rel = str(args.get("path") or "").strip().replace("\\", "/").lstrip("/")
+            content = args.get("content")
+            if not rel or content is None:
+                return json.dumps({"error": "write_file requires both 'path' and 'content'"}), True, False
+            content_str = str(content)
+            ext = rel.rsplit(".", 1)[-1].lower() if "." in rel else ""
+            art = FileArtifact(path=rel, content=content_str, language=ext)
+            written_artifacts[rel] = art
+
+            wrote_disk = False
+            if self.config.write_files_to_disk and self.workspace.root:
+                written = self.workspace.write_artifacts([art])
+                wrote_disk = bool(written)
+                if written:
+                    await self._emit("files_updated", {"paths": written})
+
+            disk_note = " (saved to disk)" if wrote_disk else " (staged in memory)"
+            tool_log.append(f"write_file({rel}, {len(content_str)} chars)")
+            await self._append_stream_note(f"\n[Tool] write_file('{rel}') ✓ {len(content_str):,} chars{disk_note}")
+            return json.dumps({"status": "ok", "path": rel, "bytes": len(content_str)}), False, False
+
+        # Incremental Director planning tools
+        if name == "set_plan_overview" and plan_draft is not None:
+            title = str(args.get("title") or "").strip()
+            summary = str(args.get("summary") or "").strip()
+            architecture = str(args.get("architecture") or "").strip()
+            if not title or not summary:
+                return json.dumps({"error": "set_plan_overview requires 'title', 'summary', and 'architecture'"}), True, False
+            plan_draft.title = title
+            plan_draft.summary = summary
+            plan_draft.architecture = architecture
+            self.state.plan = plan_draft
+            tool_log.append(f"set_plan_overview({title})")
+            await self._append_stream_note(f"\n[Tool] set_plan_overview('{title}') ✓")
+            await self._emit("state")
+            return json.dumps({"status": "ok", "title": title}), False, False
+
+        if name == "add_design_task" and plan_draft is not None:
+            tid = str(args.get("id") or f"T{len(plan_draft.tasks) + 1}").strip()
+            title = str(args.get("title") or "").strip()
+            desc = str(args.get("description") or "").strip()
+            criteria = [str(c) for c in (args.get("acceptance_criteria") or []) if str(c).strip()]
+            files = [str(f).strip() for f in (args.get("target_files") or []) if str(f).strip()]
+            if not title or not desc:
+                return json.dumps({"error": "add_design_task requires 'id', 'title', and 'description'"}), True, False
+            # Replace existing task if same ID re-submitted, else append
+            existing_idx = next((i for i, t in enumerate(plan_draft.tasks) if t.id == tid), None)
+            new_task = DesignTask(
+                id=tid,
+                title=title,
+                description=desc,
+                acceptance_criteria=criteria,
+                target_files=files,
+            )
+            if existing_idx is not None:
+                plan_draft.tasks[existing_idx] = new_task
+            else:
+                plan_draft.tasks.append(new_task)
+            self.state.plan = plan_draft
+            tool_log.append(f"add_design_task({tid}: {title})")
+            await self._append_stream_note(
+                f"\n[Tool] add_design_task({tid}: '{title}' · {len(files)} target file(s)) ✓"
+            )
+            await self._emit("state")
+            return json.dumps({"status": "ok", "task_id": tid, "total_tasks": len(plan_draft.tasks)}), False, False
+
+        # Required completion tools
+        if name == required_tool:
+            if name == "finalize_design_plan":
+                if plan_draft is None or len(plan_draft.tasks) == 0:
+                    return (
+                        json.dumps({"error": "You must add at least one task via add_design_task before calling finalize_design_plan."}),
+                        True,
+                        False,
+                    )
+                if not plan_draft.title:
+                    plan_draft.title = "Design Plan"
+                tool_log.append(f"finalize_design_plan({len(plan_draft.tasks)} tasks)")
+                await self._append_stream_note(
+                    f"\n[Tool] finalize_design_plan() ✓ {len(plan_draft.tasks)} task(s) locked in"
+                )
+                return json.dumps({"status": "accepted", "tasks": len(plan_draft.tasks)}), False, True
+
+            if name == "submit_task_deliverable":
+                if not str(args.get("deliverable_markdown") or args.get("summary") or "").strip():
+                    return (
+                        json.dumps({"error": "submit_task_deliverable requires 'summary' and 'deliverable_markdown'"}),
+                        True,
+                        False,
+                    )
+                tool_log.append("submit_task_deliverable()")
+                await self._append_stream_note("\n[Tool] submit_task_deliverable() ✓ handed off to QA")
+                return json.dumps({"status": "accepted"}), False, True
+
+            if name == "submit_qa_verdict":
+                if "passed" not in args:
+                    return json.dumps({"error": "submit_qa_verdict requires boolean 'passed'"}), True, False
+                v_str = "PASS" if args.get("passed") else "FAIL"
+                tool_log.append(f"submit_qa_verdict({v_str}, score={args.get('score', 0)})")
+                await self._append_stream_note(
+                    f"\n[Tool] submit_qa_verdict({v_str} · {args.get('score', 0)}/100) ✓"
+                )
+                return json.dumps({"status": "accepted"}), False, True
+
+            if name == "submit_design_review":
+                if "approved" not in args:
+                    return json.dumps({"error": "submit_design_review requires boolean 'approved'"}), True, False
+                v_str = "APPROVED" if args.get("approved") else "REJECTED"
+                tool_log.append(f"submit_design_review({v_str}, score={args.get('score', 0)})")
+                await self._append_stream_note(
+                    f"\n[Tool] submit_design_review({v_str} · {args.get('score', 0)}/100) ✓"
+                )
+                return json.dumps({"status": "accepted"}), False, True
+
+        return json.dumps({"error": f"Unhandled tool '{name}'"}), True, False
 
     def _add_feed(
         self,
         role: AgentRole,
+        model_used: str,
         title: str,
         summary: str,
         metrics: StreamMetrics,
+        content_override: str = "",
         *,
         cycle: int,
         task_id: Optional[str] = None,
@@ -329,10 +896,10 @@ class OrchestratorEngine:
             FeedEntry(
                 id=uuid.uuid4().hex[:10],
                 role=role,
-                model=self.config.roles[role].model,
+                model=model_used,
                 title=title,
                 summary=summary,
-                content=metrics.content,
+                content=content_override or metrics.content or summary,
                 thinking=metrics.thinking,
                 cycle=cycle,
                 task_id=task_id,
@@ -369,10 +936,12 @@ class OrchestratorEngine:
                     if cycle == 1
                     else f"Cycle {cycle} · Director revising Design Plan"
                 )
-                d_metrics = await self._invoke_role(
+                d_res = await self._invoke_role_with_tools(
                     AgentRole.DIRECTOR, DIRECTOR_SYSTEM, director_prompt, d_title
                 )
-                plan = parse_design_plan(d_metrics.content, cycle=cycle)
+                plan = d_res.built_plan
+                if plan is None or not plan.tasks:
+                    raise RuntimeError("Director finalized plan without adding any tasks.")
 
                 # Carry over passed tasks if revising and task wasn't flagged affected;
                 # preserve prior revisions on affected tasks so cross-cycle diffs work too.
@@ -393,11 +962,17 @@ class OrchestratorEngine:
 
                 self.state.plan = plan
                 previous_plan = plan
+                plan_md = (
+                    f"**{plan.title}**\n\n{plan.summary}\n\n"
+                    + "\n".join(f"- **{t.id}**: {t.title}" for t in plan.tasks)
+                )
                 self._add_feed(
                     AgentRole.DIRECTOR,
+                    d_res.model_used,
                     f"Design Plan (Cycle {cycle}): {plan.title}",
-                    f"{len(plan.tasks)} tasks planned · {plan.summary[:160]}",
-                    d_metrics,
+                    f"{len(plan.tasks)} tasks planned · {plan.summary[:150]}",
+                    d_res.metrics,
+                    content_override=d_res.metrics.content or plan_md,
                     cycle=cycle,
                 )
                 save_run(self.state)
@@ -427,51 +1002,61 @@ class OrchestratorEngine:
                             plan=plan,
                             task=task,
                             completed_tasks=completed_tasks,
+                            workspace_tree=self.workspace.tree_summary(),
                             qa_feedback=qa_feedback,
                             user_guidance=self._consume_guidance(),
                         )
                         e_title = (
                             f"Cycle {cycle} · {task.id}: {task.title} · Engineer (Iter {qa_iter})"
                         )
-                        e_metrics = await self._invoke_role(
+                        e_res = await self._invoke_role_with_tools(
                             AgentRole.ENGINEER, ENGINEER_SYSTEM, eng_prompt, e_title
                         )
 
-                        artifacts = extract_file_artifacts(e_metrics.content)
-                        task.current_output = e_metrics.content
-                        task.current_files = artifacts
+                        artifacts = list(e_res.written_artifacts)
 
-                        written_paths: list[str] = []
-                        if self.config.write_files_to_disk and self.workspace.root and artifacts:
-                            written_paths = self.workspace.write_artifacts(artifacts)
-                            if written_paths:
-                                await self._emit("files_updated", {"paths": written_paths})
+                        deliverable_md = str(
+                            (e_res.completion_args or {}).get("deliverable_markdown")
+                            or (e_res.completion_args or {}).get("summary")
+                            or ""
+                        )
+
+                        # Append concise file code blocks to deliverable_md so Revision Diffs show file changes too!
+                        full_output = deliverable_md
+                        if artifacts:
+                            file_sections = [
+                                f"\n\n#### `{a.path}`\n```{a.language}\n{a.content}\n```"
+                                for a in artifacts
+                                if a.path not in deliverable_md or a.content[:60] not in deliverable_md
+                            ]
+                            if file_sections:
+                                full_output = deliverable_md + "".join(file_sections)
+
+                        task.current_output = full_output
+                        task.current_files = artifacts
 
                         revision = TaskRevision(
                             iteration=qa_iter,
                             cycle=cycle,
-                            output_markdown=e_metrics.content,
+                            output_markdown=full_output,
                             files=artifacts,
                         )
                         task.revisions.append(revision)
 
-                        files_note = (
-                            f" · Wrote {len(written_paths)} file(s)"
-                            if written_paths
-                            else (f" · {len(artifacts)} file(s)" if artifacts else "")
-                        )
+                        files_note = f" · {len(artifacts)} file(s)" if artifacts else ""
                         self._add_feed(
                             AgentRole.ENGINEER,
+                            e_res.model_used,
                             f"{task.id}: {task.title} (Iter {qa_iter})",
-                            f"Delivered {e_metrics.completion_tokens} tokens @ {e_metrics.tokens_per_sec:.1f} tok/s{files_note}",
-                            e_metrics,
+                            f"Delivered {e_res.metrics.completion_tokens} tokens @ {e_res.metrics.tokens_per_sec:.1f} tok/s{files_note}",
+                            e_res.metrics,
+                            content_override=full_output,
                             cycle=cycle,
                             task_id=task.id,
                             iteration=qa_iter,
                         )
                         save_run(self.state)
 
-                        # Check if user clicked Force-Approve during engineering
                         if self._force_approve:
                             self._force_approve = False
                             forced = QAVerdict(
@@ -495,14 +1080,14 @@ class OrchestratorEngine:
                             user_prompt=self.state.prompt,
                             plan=plan,
                             task=task,
-                            engineer_output=e_metrics.content,
+                            engineer_output=full_output,
                             iteration=qa_iter,
                         )
                         q_title = f"Cycle {cycle} · {task.id}: {task.title} · QA Audit (Iter {qa_iter})"
-                        q_metrics = await self._invoke_role(
+                        q_res = await self._invoke_role_with_tools(
                             AgentRole.QA, QA_SYSTEM, qa_prompt, q_title
                         )
-                        verdict = parse_qa_verdict(q_metrics.content, iteration=qa_iter)
+                        verdict = _qa_from_tool_args(q_res.completion_args or {}, iteration=qa_iter)
                         if self._force_approve:
                             self._force_approve = False
                             verdict.passed = True
@@ -511,11 +1096,23 @@ class OrchestratorEngine:
                         task.qa_history.append(verdict)
                         revision.qa_verdict = verdict
 
+                        qa_md = (
+                            f"**Verdict:** {'PASS' if verdict.passed else 'FAIL'} ({verdict.score}/100)\n\n"
+                            f"{verdict.summary}\n"
+                            + (
+                                "\n**Issues:**\n" + "\n".join(f"- {i}" for i in verdict.issues)
+                                if verdict.issues
+                                else ""
+                            )
+                            + (f"\n\n**Fix Instructions:**\n{verdict.fix_instructions}" if verdict.fix_instructions else "")
+                        )
                         self._add_feed(
                             AgentRole.QA,
+                            q_res.model_used,
                             f"QA Audit {task.id} (Iter {qa_iter}) — {verdict.score}/100",
                             verdict.summary,
-                            q_metrics,
+                            q_res.metrics,
+                            content_override=qa_md,
                             cycle=cycle,
                             task_id=task.id,
                             iteration=qa_iter,
@@ -535,7 +1132,6 @@ class OrchestratorEngine:
                             await self._emit("chime", {"sound": "qa_failed"})
                             await self._emit("state")
                     else:
-                        # Max QA loops reached; proceed to Final Design Review to adjudicate
                         task.status = TaskStatus.PASSED
                         await self._emit("state")
 
@@ -552,18 +1148,35 @@ class OrchestratorEngine:
                     cycle=cycle,
                 )
                 r_title = f"Cycle {cycle} · Final Design Review Agent auditing complete design"
-                r_metrics = await self._invoke_role(
+                r_res = await self._invoke_role_with_tools(
                     AgentRole.REVIEW, REVIEW_SYSTEM, rev_prompt, r_title
                 )
-                review_verdict = parse_review_verdict(r_metrics.content, cycle=cycle)
+                review_verdict = _review_from_tool_args(r_res.completion_args or {}, cycle=cycle)
                 self.state.review_history.append(review_verdict)
                 last_review = review_verdict
 
+                rev_md = (
+                    f"**Decision:** {'APPROVED' if review_verdict.approved else 'REJECTED'} "
+                    f"({review_verdict.score}/100)\n\n{review_verdict.summary}\n"
+                    + (
+                        "\n**Critical Gaps:**\n"
+                        + "\n".join(f"- {g}" for g in review_verdict.critical_gaps)
+                        if review_verdict.critical_gaps
+                        else ""
+                    )
+                    + (
+                        f"\n\n**Revision Instructions:**\n{review_verdict.revision_instructions}"
+                        if review_verdict.revision_instructions
+                        else ""
+                    )
+                )
                 self._add_feed(
                     AgentRole.REVIEW,
+                    r_res.model_used,
                     f"Final Design Review (Cycle {cycle}) — {review_verdict.score}/100",
                     review_verdict.summary,
-                    r_metrics,
+                    r_res.metrics,
+                    content_override=rev_md,
                     cycle=cycle,
                     verdict="APPROVED" if review_verdict.approved else "REJECTED",
                 )
@@ -583,7 +1196,6 @@ class OrchestratorEngine:
                     await self._emit("state")
                     return
                 else:
-                    # Mark affected tasks for revision visually
                     affected = set(review_verdict.affected_task_ids)
                     for t in plan.tasks:
                         if not affected or t.id in affected:
@@ -592,7 +1204,6 @@ class OrchestratorEngine:
                     await self._emit("chime", {"sound": "review_rejected"})
                     await self._emit("state")
 
-            # Reached max macro cycles without explicit approval
             self.state.status = RunStatus.COMPLETED
             self.state.telemetry.phase = "completed"
             self.state.active_role = None

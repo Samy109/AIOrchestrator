@@ -65,6 +65,7 @@ CONTEXT_PRESETS: list[tuple[str, int]] = [
     ("32K", 32768),
     ("64K", 65536),
     ("128K", 131072),
+    ("256K", 262144),
 ]
 
 
@@ -107,6 +108,9 @@ class OrchestratorConfig(BaseModel):
     ollama_url: str = "http://localhost:11434"
     max_qa_loops: int = 5
     max_macro_cycles: int = 3
+    max_tool_failures: int = 3
+    fallback_model: str = ""  # Empty = auto-pick another installed model
+    unload_on_model_switch: bool = True
     write_files_to_disk: bool = True
     audio_enabled: bool = True
     audio_volume: float = 0.35
@@ -199,7 +203,10 @@ class DesignPlan(BaseModel):
 class TelemetrySnapshot(BaseModel):
     active_role: Optional[AgentRole] = None
     active_model: str = ""
-    phase: str = "idle"  # idle, loading_model, thinking, generating, paused, completed, error
+    fallback_from_model: str = ""
+    tool_strikes: int = 0
+    active_tool: str = ""
+    phase: str = "idle"  # idle, loading_model, thinking, generating, calling_tool, fallback_switch, paused, completed, error
     tokens_per_sec: float = 0.0
     tps_history: list[float] = Field(default_factory=list)
     prompt_tokens: int = 0
