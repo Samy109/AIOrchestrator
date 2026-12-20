@@ -1,0 +1,144 @@
+"""Live token streaming workspace, thinking drawer, and agent handoff feed."""
+from __future__ import annotations
+
+import html
+
+from nicegui import ui
+
+from orchestrator.models import ROLE_META, RunState, RunStatus
+
+
+class LiveStreamPanel:
+    """Shows full real-time token streaming, collapsible thinking block, and handoff timeline."""
+
+    def __init__(self) -> None:
+        with ui.column().classes("w-full gap-3"):
+            # Active stream header
+            self.banner = ui.html("", sanitize=False).classes("w-full")
+
+            # Collapsible thinking drawer (shown only when model outputs reasoning tokens)
+            self.thinking_expansion = (
+                ui.expansion("Model Thinking / Reasoning", icon="psychology")
+                .classes("w-full studio-card-elevated text-xs")
+                .props("dense")
+            )
+            with self.thinking_expansion:
+                self.thinking_code = ui.html("", sanitize=False).classes("w-full p-2")
+            self.thinking_expansion.set_visibility(False)
+
+            # Live token output box
+            with ui.scroll_area().classes(
+                "w-full studio-card-elevated p-4"
+            ).style("height: 390px;") as self.stream_scroll:
+                self.stream_html = ui.html("", sanitize=False).classes("w-full")
+
+            # Chronological agent handoff feed
+            with ui.row().classes("w-full items-center justify-between mt-1"):
+                ui.label("Agent Handoff & Verdict Timeline").classes(
+                    "text-xs font-semibold uppercase tracking-wider text-studio-muted"
+                )
+                self.feed_count = ui.label("0 events").classes("text-xs font-mono text-studio-muted")
+
+            self.feed_container = ui.column().classes("w-full gap-2")
+
+    def update_stream_only(self, state: RunState) -> None:
+        """Fast path called during token streaming to avoid rebuilding the feed."""
+        role = state.active_role
+        meta = ROLE_META[role] if role else None
+        color = meta["color"] if meta else "#64748b"
+        role_label = meta["label"] if meta else "Idle"
+        model_name = state.telemetry.active_model or "—"
+        title = state.live_stream_title or "Ready to orchestrate"
+        is_generating = state.status == RunStatus.RUNNING
+
+        self.banner.content = f"""
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;
+                    padding:8px 12px;border-radius:10px;background:var(--bg-elevated);border-left:3px solid {color};">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span style="font-size:0.74rem;font-weight:700;color:{color};text-transform:uppercase;">{html.escape(role_label)}</span>
+            <span style="font-size:0.82rem;font-weight:600;color:var(--text-primary);">{html.escape(title)}</span>
+          </div>
+          <span style="font-size:0.74rem;font-family:'JetBrains Mono',monospace;color:var(--text-muted);">{html.escape(model_name)}</span>
+        </div>
+        """
+
+        if state.live_thinking_text:
+            self.thinking_expansion.set_visibility(True)
+            safe_think = html.escape(state.live_thinking_text)
+            self.thinking_code.content = (
+                f'<pre style="white-space:pre-wrap;font-size:0.78rem;color:var(--text-secondary);margin:0;">'
+                f"{safe_think}</pre>"
+            )
+        else:
+            self.thinking_expansion.set_visibility(False)
+
+        if state.live_stream_text:
+            safe_text = html.escape(state.live_stream_text)
+            cursor = '<span class="stream-cursor"></span>' if is_generating else ""
+            self.stream_html.content = (
+                f'<pre style="white-space:pre-wrap;word-break:break-word;margin:0;'
+                f"font-family:'JetBrains Mono',monospace;font-size:0.83rem;line-height:1.6;"
+                f'color:var(--text-primary);">{safe_text}{cursor}</pre>'
+            )
+            try:
+                self.stream_scroll.scroll_to(percent=1.0)
+            except Exception:
+                pass
+        else:
+            if state.status == RunStatus.RUNNING:
+                msg = (
+                    "Loading model into VRAM..."
+                    if state.telemetry.phase == "loading_model"
+                    else "Waiting for first token..."
+                )
+                self.stream_html.content = (
+                    f'<div style="color:var(--text-muted);font-size:0.85rem;padding:12px 0;">'
+                    f'{msg} <span class="stream-cursor"></span></div>'
+                )
+            else:
+                self.stream_html.content = (
+                    '<div style="color:var(--text-muted);font-size:0.85rem;padding:24px 0;text-align:center;">'
+                    "Live token output will stream here as your Director, Engineer, QA, and Design Review agents work."
+                    "</div>"
+                )
+
+    def update_full(self, state: RunState) -> None:
+        self.update_stream_only(state)
+        self.feed_count.text = f"{len(state.feed)} event(s)"
+        self.feed_container.clear()
+
+        if not state.feed:
+            return
+
+        with self.feed_container:
+            for entry in state.feed[:30]:
+                meta = ROLE_META[entry.role]
+                color = meta["color"]
+                verdict_html = ""
+                if entry.verdict:
+                    v_col = "#10b981" if entry.verdict in ("PASS", "APPROVED") else "#f43f5e"
+                    verdict_html = (
+                        f'<span style="font-size:0.68rem;font-weight:700;padding:2px 8px;border-radius:999px;'
+                        f'background:{v_col}22;color:{v_col};">{entry.verdict}</span>'
+                    )
+
+                with ui.expansion().classes("w-full studio-card-elevated").props("dense") as exp:
+                    with exp.add_slot("header"):
+                        ui.html(
+                            f"""
+                            <div style="display:flex;align-items:center;justify-content:space-between;width:100%;gap:10px;padding:2px 4px;">
+                              <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                                <span style="width:8px;height:8px;border-radius:999px;background:{color};flex-shrink:0;"></span>
+                                <span style="font-weight:600;font-size:0.8rem;color:var(--text-primary);">{html.escape(entry.title)}</span>
+                                {verdict_html}
+                              </div>
+                              <div style="font-family:'JetBrains Mono',monospace;font-size:0.72rem;color:var(--text-muted);white-space:nowrap;">
+                                {html.escape(entry.model)} · {entry.tokens:,} tok · {entry.tokens_per_sec:.1f} tok/s
+                              </div>
+                            </div>
+                            """,
+                            sanitize=False,
+                        ).classes("w-full")
+                    with ui.column().classes("w-full p-3 gap-2"):
+                        ui.label(entry.summary).classes("text-xs text-studio-secondary")
+                        ui.markdown(entry.content).classes("studio-markdown w-full")

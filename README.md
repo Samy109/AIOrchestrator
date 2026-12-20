@@ -1,0 +1,39 @@
+# AI Orchestrator — Local Ollama Studio
+
+A 100% Python native desktop studio for orchestrating **local Ollama models** across a 4-agent engineering team: **Team Director**, **Lead Engineer**, **QA Specialist**, and **Final Design Review**.
+
+## How It Works
+
+```mermaid
+flowchart LR
+    Start(["User Prompt & Folder"]) --> Director["1. Director: Plan & Tasks"]
+    Director --> Engineer["2. Engineer: Build & Write Files"]
+    Engineer --> QA["3. QA: Audit Task"]
+    QA -- "FAIL: Revise" --> Engineer
+    QA -- "PASS" --> Next{"More Tasks?"}
+    Next -- "Yes" --> Engineer
+    Next -- "No" --> Review["4. Design Review: Full Audit"]
+    Review -- "REJECTED: Replan" --> Director
+    Review -- "APPROVED" --> Done(["Complete Deliverable"])
+```
+
+## Features
+
+- **Per-Role Local Model & Context Limit (`num_ctx`) Control**: Assign any locally installed Ollama model to each role, set custom context limits (`4K`–`128K` presets or custom values), temperature, `keep_alive`, and optional custom system prompts.
+- **Real-Time Streaming & Telemetry**: Full token-by-token streaming with collapsible thinking/reasoning blocks, live `tok/s` readout & sparkline, context window usage bar, TTFT, elapsed time, and VRAM model-loading status.
+- **Visual Pipeline & Task Tracker**: Animated 4-node workflow bar showing active models and loop counters (`Cycle`, `Task`, `Engineer ↔ QA Loop`), paired with the Director's interactive task plan sidebar.
+- **Project Folder Creation & Direct Disk Writes**: Browse or create a target project folder (with native Windows OS folder picker), automatically write generated files safely inside it, and inspect them in the live **Project Files** explorer.
+- **Engineer ↔ QA Revision Diffs**: Color-coded unified diffs across iterations and macro cycles alongside the QA feedback that triggered each revision.
+- **Desktop Polish**: Native Windows desktop window (`pywebview` + `NiceGUI`), Dark/Light theme toggle, synthesized Web Audio studio chimes, run history persistence, and one-click `.md` / `.json` export.
+
+## Quick Start (Windows)
+
+1. Install [Python 3.11+](https://www.python.org/) and [Ollama](https://ollama.com/) (with at least one local model pulled, e.g. `ollama pull qwen2.5-coder:14b`).
+2. Double-click **`Launch_AI_Orchestrator.bat`** — on first launch it automatically creates `.venv`, installs dependencies, and opens the native desktop app.
+
+### Manual Launch
+```bash
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\python main.py
+```

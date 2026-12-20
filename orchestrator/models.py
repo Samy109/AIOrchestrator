@@ -1,0 +1,250 @@
+"""Pydantic data models for the AI Orchestrator."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Optional
+from pydantic import BaseModel, Field
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class AgentRole(str, Enum):
+    DIRECTOR = "director"
+    ENGINEER = "engineer"
+    QA = "qa"
+    REVIEW = "review"
+
+
+ROLE_META: dict[AgentRole, dict[str, str]] = {
+    AgentRole.DIRECTOR: {
+        "label": "Team Director",
+        "short": "Director",
+        "description": "Writes & revises the overarching design plan and task breakdown",
+        "color": "#8b5cf6",
+        "bg_soft": "rgba(139, 92, 246, 0.14)",
+        "border": "rgba(139, 92, 246, 0.45)",
+        "icon": "architecture",
+    },
+    AgentRole.ENGINEER: {
+        "label": "Lead Engineer",
+        "short": "Engineer",
+        "description": "Implements each task thoroughly and writes deliverables & project files",
+        "color": "#06b6d4",
+        "bg_soft": "rgba(6, 182, 212, 0.14)",
+        "border": "rgba(6, 182, 212, 0.45)",
+        "icon": "code",
+    },
+    AgentRole.QA: {
+        "label": "QA Specialist",
+        "short": "QA",
+        "description": "Audits each task against acceptance criteria with PASS / FAIL feedback",
+        "color": "#f59e0b",
+        "bg_soft": "rgba(245, 158, 11, 0.14)",
+        "border": "rgba(245, 158, 11, 0.45)",
+        "icon": "verified",
+    },
+    AgentRole.REVIEW: {
+        "label": "Design Review",
+        "short": "Review",
+        "description": "Meticulously validates the complete assembled design end-to-end",
+        "color": "#f43f5e",
+        "bg_soft": "rgba(244, 63, 94, 0.14)",
+        "border": "rgba(244, 63, 94, 0.45)",
+        "icon": "workspace_premium",
+    },
+}
+
+
+CONTEXT_PRESETS: list[tuple[str, int]] = [
+    ("4K", 4096),
+    ("8K", 8192),
+    ("16K", 16384),
+    ("32K", 32768),
+    ("64K", 65536),
+    ("128K", 131072),
+]
+
+
+class TaskStatus(str, Enum):
+    PENDING = "pending"
+    ENGINEERING = "engineering"
+    QA_REVIEW = "qa_review"
+    REVISING = "revising"
+    PASSED = "passed"
+    NEEDS_REVISION = "needs_revision"
+
+
+class RunStatus(str, Enum):
+    IDLE = "idle"
+    RUNNING = "running"
+    PAUSED = "paused"
+    COMPLETED = "completed"
+    STOPPED = "stopped"
+    ERROR = "error"
+
+
+class RoleConfig(BaseModel):
+    model: str = ""
+    num_ctx: int = 16384
+    temperature: float = 0.35
+    keep_alive: str = "10m"
+    system_prompt_override: str = ""
+
+
+def default_role_configs() -> dict[AgentRole, RoleConfig]:
+    return {
+        AgentRole.DIRECTOR: RoleConfig(model="", num_ctx=16384, temperature=0.4),
+        AgentRole.ENGINEER: RoleConfig(model="", num_ctx=32768, temperature=0.3),
+        AgentRole.QA: RoleConfig(model="", num_ctx=16384, temperature=0.2),
+        AgentRole.REVIEW: RoleConfig(model="", num_ctx=32768, temperature=0.2),
+    }
+
+
+class OrchestratorConfig(BaseModel):
+    ollama_url: str = "http://localhost:11434"
+    max_qa_loops: int = 5
+    max_macro_cycles: int = 3
+    write_files_to_disk: bool = True
+    audio_enabled: bool = True
+    audio_volume: float = 0.35
+    dark_mode: bool = True
+    last_project_folder: str = ""
+    recent_folders: list[str] = Field(default_factory=list)
+    roles: dict[AgentRole, RoleConfig] = Field(default_factory=default_role_configs)
+
+
+class OllamaModelInfo(BaseModel):
+    name: str
+    size_bytes: int = 0
+    parameter_size: str = ""
+    quantization: str = ""
+    family: str = ""
+    context_length: Optional[int] = None
+
+    @property
+    def size_gb(self) -> str:
+        if self.size_bytes <= 0:
+            return ""
+        return f"{self.size_bytes / (1024 ** 3):.1f} GB"
+
+    @property
+    def badge(self) -> str:
+        parts = [p for p in [self.parameter_size, self.quantization, self.size_gb] if p]
+        if self.context_length:
+            parts.append(f"max {self.context_length // 1024}K ctx")
+        return " · ".join(parts)
+
+
+class FileArtifact(BaseModel):
+    path: str
+    content: str
+    language: str = ""
+
+
+class QAVerdict(BaseModel):
+    passed: bool
+    score: int = 0
+    summary: str = ""
+    issues: list[str] = Field(default_factory=list)
+    fix_instructions: str = ""
+    iteration: int = 1
+    timestamp: str = Field(default_factory=utc_now_iso)
+
+
+class ReviewVerdict(BaseModel):
+    approved: bool
+    score: int = 0
+    summary: str = ""
+    critical_gaps: list[str] = Field(default_factory=list)
+    revision_instructions: str = ""
+    affected_task_ids: list[str] = Field(default_factory=list)
+    cycle: int = 1
+    timestamp: str = Field(default_factory=utc_now_iso)
+
+
+class TaskRevision(BaseModel):
+    iteration: int
+    cycle: int
+    output_markdown: str
+    files: list[FileArtifact] = Field(default_factory=list)
+    qa_verdict: Optional[QAVerdict] = None
+    timestamp: str = Field(default_factory=utc_now_iso)
+
+
+class DesignTask(BaseModel):
+    id: str
+    title: str
+    description: str
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    target_files: list[str] = Field(default_factory=list)
+    status: TaskStatus = TaskStatus.PENDING
+    qa_iteration: int = 0
+    current_output: str = ""
+    current_files: list[FileArtifact] = Field(default_factory=list)
+    revisions: list[TaskRevision] = Field(default_factory=list)
+    qa_history: list[QAVerdict] = Field(default_factory=list)
+
+
+class DesignPlan(BaseModel):
+    title: str = ""
+    summary: str = ""
+    architecture: str = ""
+    tasks: list[DesignTask] = Field(default_factory=list)
+    cycle: int = 1
+
+
+class TelemetrySnapshot(BaseModel):
+    active_role: Optional[AgentRole] = None
+    active_model: str = ""
+    phase: str = "idle"  # idle, loading_model, thinking, generating, paused, completed, error
+    tokens_per_sec: float = 0.0
+    tps_history: list[float] = Field(default_factory=list)
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_prompt_tokens: int = 0
+    total_completion_tokens: int = 0
+    num_ctx: int = 16384
+    ttft_ms: float = 0.0
+    load_duration_ms: float = 0.0
+    elapsed_sec: float = 0.0
+
+
+class FeedEntry(BaseModel):
+    id: str
+    role: AgentRole
+    model: str
+    title: str
+    summary: str
+    content: str
+    thinking: str = ""
+    cycle: int = 1
+    task_id: Optional[str] = None
+    iteration: int = 1
+    verdict: Optional[str] = None  # PASS, FAIL, APPROVED, REJECTED
+    tokens_per_sec: float = 0.0
+    tokens: int = 0
+    timestamp: str = Field(default_factory=utc_now_iso)
+
+
+class RunState(BaseModel):
+    run_id: str = ""
+    prompt: str = ""
+    project_folder: str = ""
+    status: RunStatus = RunStatus.IDLE
+    macro_cycle: int = 0
+    active_role: Optional[AgentRole] = None
+    active_task_id: Optional[str] = None
+    active_task_index: int = -1
+    plan: Optional[DesignPlan] = None
+    review_history: list[ReviewVerdict] = Field(default_factory=list)
+    feed: list[FeedEntry] = Field(default_factory=list)
+    telemetry: TelemetrySnapshot = Field(default_factory=TelemetrySnapshot)
+    live_stream_text: str = ""
+    live_thinking_text: str = ""
+    live_stream_title: str = ""
+    error_message: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
