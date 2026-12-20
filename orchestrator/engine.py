@@ -506,20 +506,40 @@ class OrchestratorEngine:
         ]
 
         consecutive_failures = 0
-        max_total_turns = 24 if role in (AgentRole.QA, AgentRole.REVIEW) else 45
+        if role == AgentRole.ENGINEER:
+            max_total_turns = 120
+        elif role == AgentRole.DIRECTOR:
+            max_total_turns = 60
+        else:
+            max_total_turns = 40
         thinking_turn_idx = 0
 
         for turn_idx in range(max_total_turns):
             await self._check_gates()
 
             turns_left = max_total_turns - turn_idx
-            if turns_left in (4, 2):
+            active_tools = tools
+            if turns_left in (5, 2):
                 messages.append(
                     {
                         "role": "user",
                         "content": (
                             f"[TURN BUDGET WARNING] Only {turns_left} turn(s) remaining. "
-                            f"Stop reading files and immediately invoke `{required_tool}` with your final result."
+                            f"Wrap up your work and invoke `{required_tool}` with your result."
+                        ),
+                    }
+                )
+            elif turns_left == 1:
+                # Lock available tools to the completion tool so the agent hands off cleanly instead of crashing
+                completion_only = [t for t in tools if t["function"]["name"] == required_tool]
+                if completion_only:
+                    active_tools = completion_only
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[FINAL TURN] You have 1 turn left. You MUST call `{required_tool}` right now "
+                            f"to hand off your current progress cleanly."
                         ),
                     }
                 )
@@ -580,7 +600,7 @@ class OrchestratorEngine:
                 step_metrics = await self.ollama.stream_chat(
                     model=current_model,
                     messages=safe_messages,
-                    tools=tools,
+                    tools=active_tools,
                     num_ctx=rc.num_ctx,
                     temperature=effective_temp,
                     keep_alive=rc.keep_alive,
@@ -863,9 +883,17 @@ class OrchestratorEngine:
                 await self._append_stream_note(f"\n[Loop Guard] Blocked redundant re-read of '{rel}'")
                 return json.dumps({"status": "already_read", "note": note}), False, False
             try:
-                content = self.workspace.read_file(rel)
-                tool_log.append(f"read_file({rel}) -> {len(content)} chars")
-                await self._append_stream_note(f"\n[Tool] read_file('{rel}') → {len(content):,} chars")
+                s_line = args.get("start_line")
+                e_line = args.get("end_line")
+                content = self.workspace.read_file(
+                    rel,
+                    start_line=int(s_line) if s_line is not None else None,
+                    end_line=int(e_line) if e_line is not None else None,
+                    numbered=True,
+                )
+                range_note = f" (L{s_line or 1}-{e_line or 'end'})" if (s_line or e_line) else ""
+                tool_log.append(f"read_file({rel}{range_note}) -> {len(content)} chars")
+                await self._append_stream_note(f"\n[Tool] read_file('{rel}'{range_note}) → {len(content):,} chars")
                 return json.dumps({"path": rel, "content": content}), False, False
             except Exception as exc:
                 return json.dumps({"error": str(exc)}), True, False

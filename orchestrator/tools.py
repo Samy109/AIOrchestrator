@@ -22,14 +22,25 @@ TOOL_READ_FILE: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "read_file",
-        "description": "Read the contents of a file inside the project folder by its relative path.",
+        "description": (
+            "Read the contents of a file inside the project folder with 1-based line numbers "
+            "(optional start_line/end_line to inspect exact stack-trace lines cleanly)."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
                     "description": "Relative path of the file inside the project folder (e.g. 'src/main.py').",
-                }
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": "Optional 1-based starting line number.",
+                },
+                "end_line": {
+                    "type": "integer",
+                    "description": "Optional 1-based ending line number (inclusive).",
+                },
             },
             "required": ["path"],
         },
@@ -96,7 +107,7 @@ TOOL_EDIT_FILE: dict[str, Any] = {
                 },
                 "target": {
                     "type": "string",
-                    "description": "Exact existing text snippet to replace (include surrounding lines for uniqueness).",
+                    "description": "Exact raw existing text snippet to replace (do NOT include line number prefixes from read_file).",
                 },
                 "replacement": {
                     "type": "string",

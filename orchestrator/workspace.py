@@ -337,11 +337,27 @@ class WorkspaceManager:
         ]
         return matches[:limit]
 
-    def read_file(self, relative_path: str, max_chars: int = 120_000) -> str:
+    def read_file(
+        self,
+        relative_path: str,
+        max_chars: int = 120_000,
+        start_line: Optional[int] = None,
+        end_line: Optional[int] = None,
+        numbered: bool = False,
+    ) -> str:
         target = self._safe_resolve(relative_path)
         if not target.exists() or not target.is_file():
             return ""
         text = target.read_text(encoding="utf-8", errors="replace")
+        if start_line is not None or end_line is not None or numbered:
+            lines = text.splitlines()
+            s = max(1, int(start_line or 1))
+            e = min(len(lines), int(end_line or len(lines)))
+            sliced = lines[s - 1 : e]
+            if numbered:
+                text = "\n".join(f"{idx}: {ln}" for idx, ln in enumerate(sliced, start=s))
+            else:
+                text = "\n".join(sliced)
         if len(text) > max_chars:
             return text[:max_chars] + "\n\n... [truncated]"
         return text
