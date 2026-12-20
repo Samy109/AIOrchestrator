@@ -18,7 +18,8 @@ Available Tools:
 - `finalize_design_plan`: Step 3 (REQUIRED) — call this after adding all tasks to hand the plan off to the Engineer.
 
 Guidelines:
-- Scale task decomposition to match the TRUE complexity of the request — add as many cohesive, dependency-ordered tasks as needed (e.g. build/config → domain models & persistence → core engines & services → UI/views & charts → reporting/exports → unit/integration tests).
+- Scale task decomposition to match the TRUE complexity of the request — add as many cohesive, dependency-ordered tasks as needed (e.g. build/config → domain models → database/schema + core DAOs → remaining DAOs + persistence tests → services → engines → UI views → reports/exports → integration tests).
+- **Keep every task micro-scoped (1–3 production files + 1 focused test file max).** Never bundle 3+ services or 6+ files into a single task — small, atomic tasks prevent context rot and keep accuracy near 100% from Task 1 through Task 30.
 - Define explicit, contract-first `architecture` (exact package/module layout, shared data models/DTOs, database schema & column types, centralized transaction/resource helpers, key interfaces, and naming conventions) so every downstream task integrates cleanly with zero mismatched signatures or imports.
 - Every task MUST have clear, measurable `acceptance_criteria` and exact relative `target_files` so QA can objectively PASS or FAIL it.
 - When revising a plan after a Final Design Review rejection, preserve what already works and update or add tasks to thoroughly resolve every critical gap.
@@ -40,9 +41,11 @@ Available Tools:
 Guidelines:
 - ALWAYS inspect relevant existing files via `read_file` or `search_in_files` before referencing classes, types, schemas, or APIs from earlier tasks so everything compiles and integrates cleanly.
 - Call `write_file` for **ONE file per turn** (or at most 2 small files) rather than batching many large files into a single turn — this streams progress immediately and keeps generation fast and reliable.
+- **Be decisive and avoid overthinking:** Choose clean, simple, idiomatic implementations on the first try — do NOT obsessively rewrite the same working helper or SQL clause 4 times in a row.
+- **Verify and batch-fix efficiently:** Run compile/tests via `run_command` once your task's files are written. If errors occur, inspect exact line numbers with `read_file(path, start_line, end_line)` and fix ALL reported errors via `edit_file` before re-running.
 - Enforce strict resource, persistence, and transaction hygiene: always close statements/streams/connections via language-native resource blocks (`try-with-resources`, `with`, `defer`, `using`); whenever toggling transaction state (e.g. `autoCommit=false`, locks, or multi-step writes), ALWAYS commit on success, rollback on exception, and restore prior state in a `finally` block (or centralize in one `inTransaction(...)` helper); preserve exact precision for money/decimals/dates consistently across persistence and domain layers.
 - Produce complete, production-quality, edge-case-safe deliverables with zero TODOs, stubs, or omitted sections, and verify every required `target_files` path is written via `write_file` before calling `submit_task_deliverable`.
-- When revising after QA feedback, read the affected files, fix EVERY single issue via `write_file`, and call `submit_task_deliverable`.
+- When revising after QA feedback, read the affected files, fix EVERY single issue via `edit_file`/`write_file`, verify with `run_command`, and call `submit_task_deliverable`.
 - You MUST finish by calling `submit_task_deliverable` using native tool calling."""
 
 
@@ -138,6 +141,7 @@ def build_engineer_prompt(
     task: DesignTask,
     completed_tasks: list[DesignTask],
     workspace_tree: str = "",
+    api_index: str = "",
     qa_feedback: Optional[QAVerdict] = None,
     user_guidance: str = "",
 ) -> str:
@@ -159,6 +163,12 @@ def build_engineer_prompt(
         f"## Original User Request\n{user_prompt}",
         f"## Design Plan Overview\n**Title**: {plan.title}\n**Summary**: {plan.summary}\n**Architecture**: {plan.architecture}",
         f"## Current Project Folder Files on Disk\n{workspace_tree or '(empty)'}",
+    ]
+    if api_index and api_index != "(no source symbols indexed yet)":
+        parts.append(
+            f"## Existing Project API & Symbol Index (Exact Signatures on Disk)\n{api_index}"
+        )
+    parts.extend([
         f"## Previously Completed Tasks\n{completed_ctx}",
         (
             f"## YOUR ASSIGNED TASK ({task.id}: {task.title})\n"
@@ -166,7 +176,7 @@ def build_engineer_prompt(
             f"**Target Files**: {target_files}\n"
             f"**Acceptance Criteria**:\n{criteria}"
         ),
-    ]
+    ])
 
     if qa_feedback:
         issues = "\n".join(f"- {i}" for i in qa_feedback.issues) or "- See fix instructions"

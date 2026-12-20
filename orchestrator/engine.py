@@ -406,21 +406,68 @@ class OrchestratorEngine:
         return total_chars // 3
 
     def _trim_messages_to_budget(self, messages: list[dict[str, Any]], num_ctx: int) -> list[dict[str, Any]]:
-        """Keep messages safely under 72% of num_ctx while ALWAYS preserving system + user messages.
-        Prevents Ollama from truncating the initial user message (which causes Qwen 'no user query found')."""
-        budget = max(2048, int(num_ctx * 0.72))
-        if self._estimate_messages_tokens(messages) <= budget:
-            return messages
-
-        # Pass 1: Compact older large tool outputs (e.g. read_file results older than the last 6 messages)
+        """Prevent BOTH hard context overflow AND mid-context 'Context Rot' (attention dilution).
+        1. Always supersedes older run_command logs (model only needs the latest build/test output).
+        2. Always supersedes older read_file outputs for the same file path (no conflicting versions).
+        3. Caps working-memory noise at min(72% of num_ctx, 26,000 tokens) while ALWAYS preserving system + user."""
         trimmed = [dict(m) for m in messages]
+
+        # Pass 0 (Always-on Context Hygiene): deduplicate stale run_command & duplicate read_file outputs
+        seen_run_cmd = False
+        seen_read_paths: set[str] = set()
+        for idx in range(len(trimmed) - 1, 1, -1):
+            m = trimmed[idx]
+            if m.get("role") != "tool":
+                continue
+            raw_content = str(m.get("content") or "")
+            if len(raw_content) <= 300:
+                continue
+            try:
+                parsed = json.loads(raw_content)
+            except Exception:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+
+            # Keep only the most recent run_command output in full
+            if "command" in parsed and "exit_code" in parsed:
+                if seen_run_cmd:
+                    m["content"] = json.dumps(
+                        {
+                            "command": parsed.get("command"),
+                            "exit_code": parsed.get("exit_code"),
+                            "note": "Superseded by a newer run_command result below.",
+                        }
+                    )
+                else:
+                    seen_run_cmd = True
+            # Keep only the most recent read_file output per file path
+            elif "path" in parsed and "content" in parsed:
+                pkey = str(parsed["path"]).replace("\\", "/").lstrip("/").lower()
+                if pkey in seen_read_paths:
+                    m["content"] = json.dumps(
+                        {
+                            "path": parsed["path"],
+                            "status": "superseded",
+                            "note": "Superseded by a newer read/edit of this file below.",
+                        }
+                    )
+                else:
+                    seen_read_paths.add(pkey)
+
+        # Effective sharp-reasoning working budget (prevents 35K+ token context rot even when num_ctx=128K)
+        budget = max(2048, min(int(num_ctx * 0.72), 26_000))
+        if self._estimate_messages_tokens(trimmed) <= budget:
+            return trimmed
+
+        # Pass 1: Compact older large tool outputs (older than the last 6 messages)
         for idx in range(2, max(2, len(trimmed) - 6)):
             m = trimmed[idx]
             raw_content = str(m.get("content") or "")
             if m.get("role") == "tool" and len(raw_content) > 800:
                 stub: dict[str, Any] = {
                     "status": "already_read",
-                    "note": "Earlier read_file output omitted for context budget (file unchanged). Do NOT re-read it; use your findings and proceed.",
+                    "note": "Earlier read_file output omitted for context hygiene (file unchanged). Do NOT re-read it; use your findings and proceed.",
                 }
                 try:
                     parsed = json.loads(raw_content)
@@ -436,7 +483,6 @@ class OrchestratorEngine:
         # Pass 2: Drop oldest middle turns (after system[0] and user[1]) while keeping the latest 6 messages
         while len(trimmed) > 8 and self._estimate_messages_tokens(trimmed) > budget:
             trimmed.pop(2)
-            # If we popped an assistant message, also pop any immediately following orphaned tool messages
             while len(trimmed) > 8 and trimmed[2].get("role") == "tool":
                 trimmed.pop(2)
 
@@ -513,9 +559,47 @@ class OrchestratorEngine:
         else:
             max_total_turns = 40
         thinking_turn_idx = 0
+        turns_since_refresh = 0
+        last_cmd_state: dict[str, Any] = {}
 
         for turn_idx in range(max_total_turns):
             await self._check_gates()
+
+            # Automatic Fresh-Context Checkpoint Reset for long Engineer debugging loops:
+            # Clears stale edit/error history before Context Rot degrades model intelligence!
+            if (
+                role == AgentRole.ENGINEER
+                and turns_since_refresh >= 14
+                and self._estimate_messages_tokens(messages) > 18_000
+                and (max_total_turns - turn_idx) > 3
+            ):
+                turns_since_refresh = 0
+                read_counts.clear()
+                written_list = ", ".join(sorted(written_artifacts.keys())) or "(none yet)"
+                cmd_note = ""
+                if last_cmd_state:
+                    cmd_note = (
+                        f"\n\n### Latest Command Result (`{last_cmd_state.get('command', '')}` — exit {last_cmd_state.get('exit_code')})\n"
+                        f"STDOUT:\n{(last_cmd_state.get('stdout') or '')[-3000:]}\n"
+                        f"STDERR:\n{(last_cmd_state.get('stderr') or '')[-1500:]}"
+                    )
+                checkpoint_prompt = (
+                    f"{user_prompt}\n\n"
+                    f"## Fresh-Context Checkpoint (Turn {turn_idx + 1})\n"
+                    f"Your earlier multi-turn edit history was cleared to keep reasoning sharp.\n"
+                    f"**Files already written/updated on disk in this task:** {written_list}"
+                    f"{cmd_note}\n\n"
+                    f"Inspect ONLY the specific failing file/lines via `read_file(path, start_line, end_line)`, "
+                    f"fix the remaining issues cleanly via `edit_file`, verify with `run_command`, and call `{required_tool}`."
+                )
+                messages = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": checkpoint_prompt},
+                ]
+                await self._append_stream_note(
+                    f"\n[Context Hygiene] Refreshed working context at Turn {turn_idx + 1} (preventing context rot)"
+                )
+            turns_since_refresh += 1
 
             turns_left = max_total_turns - turn_idx
             active_tools = tools
@@ -740,6 +824,16 @@ class OrchestratorEngine:
                             any_valid_call = True
                             consecutive_failures = 0
                             self.state.telemetry.tool_strikes = 0
+
+                        # Track latest run_command result for Fresh-Context Checkpoints
+                        if tc.name == "run_command" and not is_err:
+                            try:
+                                parsed_cmd = json.loads(tool_result)
+                                if isinstance(parsed_cmd, dict) and "exit_code" in parsed_cmd:
+                                    last_cmd_state.clear()
+                                    last_cmd_state.update(parsed_cmd)
+                            except Exception:
+                                pass
 
                         messages.append({"role": "tool", "content": tool_result})
 
@@ -972,8 +1066,15 @@ class OrchestratorEngine:
                 else:
                     status_icon = "✓" if code == 0 else f"✗ exit {code}"
                 tool_log.append(f"run_command({cmd}) -> exit {code}")
+                combined_out = (res.get("stdout") or "") + "\n" + (res.get("stderr") or "")
+                summary_line = ""
+                for ln in reversed(combined_out.splitlines()):
+                    s = ln.strip()
+                    if any(k in s for k in ("Tests run:", "[ERROR]", "FAILED", "passed", "failed", "BUILD ")):
+                        summary_line = f" | {s[:140]}"
+                        break
                 await self._append_stream_note(
-                    f"[Tool] run_command('{cmd}') {status_icon} ({res['elapsed_sec']}s)"
+                    f"[Tool] run_command('{cmd}') {status_icon} ({res['elapsed_sec']}s){summary_line}"
                 )
                 await self._emit("files_updated", {"paths": []})
                 return json.dumps(res), False, False
@@ -1274,6 +1375,7 @@ class OrchestratorEngine:
                                 task=task,
                                 completed_tasks=completed_tasks,
                                 workspace_tree=self.workspace.tree_summary(),
+                                api_index=self.workspace.build_api_index(),
                                 qa_feedback=qa_feedback,
                                 user_guidance=self._consume_guidance(),
                             )

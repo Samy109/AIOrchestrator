@@ -387,6 +387,70 @@ class WorkspaceManager:
             return "(empty project folder)"
         return "\n".join(f"- {f['path']} ({f['size']} bytes)" for f in files)
 
+    def build_api_index(self, max_files: int = 120, max_chars: int = 10_000) -> str:
+        """Build a compact cheat-sheet of public types, constructors, and method signatures
+        across existing source files so agents never guess signatures or waste turns reading 10 files."""
+        files = self.list_files(max_files=max_files)
+        if not files:
+            return "(no source files yet)"
+
+        code_exts = {"java", "py", "ts", "tsx", "js", "jsx", "cs", "go", "rs", "kt"}
+        java_like_re = re.compile(
+            r"^\s*(?:public\s+|protected\s+)?(?:static\s+|final\s+|abstract\s+|default\s+|synchronized\s+)*"
+            r"(?:class|interface|enum|record|[\w<>?,\[\]\s]+?\s+\w+\s*\([^;]*\))\s*(?:extends|implements|throws|\{|$)"
+        )
+        py_re = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+\w+[^:]*:")
+        ts_re = re.compile(r"^\s*(?:export\s+)?(?:async\s+)?(?:class|interface|type|enum|function)\s+\w+[^\n{]*")
+
+        sections: list[str] = []
+        total_len = 0
+
+        for f in files:
+            rel = str(f["path"])
+            ext = str(f["ext"]).lower()
+            if ext not in code_exts or "/test/" in rel or rel.startswith("test"):
+                continue
+            try:
+                text = self.read_file(rel, max_chars=40_000)
+            except Exception:
+                continue
+
+            sigs: list[str] = []
+            pkg_line = ""
+            for raw_ln in text.splitlines():
+                ln = raw_ln.strip()
+                if not ln or ln.startswith(("//", "*", "/*", "#", "@", "return ", "if ", "for ", "while ", "switch ", "new ")):
+                    continue
+                if ext == "java" and ln.startswith("package "):
+                    pkg_line = ln
+                    continue
+                if ext in {"java", "cs", "kt"}:
+                    if (
+                        ln.startswith(("public ", "interface ", "enum ", "record "))
+                        and not ln.endswith(";")
+                        and "=" not in ln.split("(")[0]
+                    ):
+                        clean = ln.rstrip("{").strip()
+                        if len(clean) <= 160:
+                            sigs.append(f"  {clean}")
+                elif ext == "py" and py_re.match(raw_ln):
+                    sigs.append(f"  {ln[:160]}")
+                elif ext in {"ts", "tsx", "js", "jsx"} and ts_re.match(raw_ln):
+                    sigs.append(f"  {ln.rstrip('{').strip()[:160]}")
+                elif ext in {"go", "rs"} and ln.startswith(("func ", "type ", "pub fn ", "pub struct ", "pub enum ", "pub trait ")):
+                    sigs.append(f"  {ln.rstrip('{').strip()[:160]}")
+
+            if sigs:
+                header = f"### {rel}" + (f" ({pkg_line})" if pkg_line else "")
+                block = header + "\n" + "\n".join(sigs[:28])
+                if total_len + len(block) > max_chars:
+                    sections.append("... [API index capped; use search_in_files or read_file for more]")
+                    break
+                sections.append(block)
+                total_len += len(block) + 2
+
+        return "\n\n".join(sections) if sections else "(no source symbols indexed yet)"
+
     async def run_command(
         self,
         command: str,
