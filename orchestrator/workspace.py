@@ -15,6 +15,63 @@ from typing import Any, Optional
 from .models import FileArtifact
 
 _ENV_SUMMARY_CACHE: Optional[str] = None
+_ENV_CACHE_TS: float = 0.0
+_ENV_CACHE_TTL_SEC: float = 60.0
+
+
+def _build_fresh_env() -> dict[str, str]:
+    """Return a copy of os.environ with Windows Machine+User registry PATH/toolchain vars merged in."""
+    env = os.environ.copy()
+    if os.name != "nt":
+        return env
+    try:
+        import winreg
+
+        def _read_reg_val(root: int, subkey: str, name: str) -> str:
+            try:
+                with winreg.OpenKey(root, subkey) as k:
+                    val, _ = winreg.QueryValueEx(k, name)
+                    return str(val).strip()
+            except OSError:
+                return ""
+
+        sys_key = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+        usr_key = r"Environment"
+
+        # Refresh key toolchain home variables (User overrides Machine)
+        for var in ("JAVA_HOME", "MAVEN_HOME", "M2_HOME", "GRADLE_HOME", "GOPATH", "CARGO_HOME"):
+            val = _read_reg_val(winreg.HKEY_CURRENT_USER, usr_key, var) or _read_reg_val(
+                winreg.HKEY_LOCAL_MACHINE, sys_key, var
+            )
+            if val:
+                env[var] = os.path.expandvars(val)
+
+        sys_path = _read_reg_val(winreg.HKEY_LOCAL_MACHINE, sys_key, "Path")
+        usr_path = _read_reg_val(winreg.HKEY_CURRENT_USER, usr_key, "Path")
+        cur_path = env.get("PATH") or env.get("Path") or ""
+
+        # Expand %VAR% using our refreshed env dict
+        def _expand(p: str) -> str:
+            for k, v in env.items():
+                if f"%{k}%" in p:
+                    p = p.replace(f"%{k}%", v)
+            return os.path.expandvars(p)
+
+        seen: set[str] = set()
+        merged: list[str] = []
+        for raw_block in (cur_path, sys_path, usr_path):
+            for entry in _expand(raw_block).split(";"):
+                cleaned = entry.strip().strip('"')
+                if not cleaned:
+                    continue
+                norm = cleaned.rstrip("\\").lower()
+                if norm not in seen:
+                    seen.add(norm)
+                    merged.append(cleaned)
+        env["PATH"] = ";".join(merged)
+    except Exception:
+        pass
+    return env
 
 _BLOCKED_SCAN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
@@ -43,9 +100,9 @@ _BLOCKED_SCAN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
-def _probe_tool_version(exe: str, args: list[str]) -> Optional[str]:
+def _probe_tool_version(exe: str, args: list[str], env: dict[str, str]) -> Optional[str]:
     """Return a concise single-line version string for an executable on PATH, or None."""
-    path = shutil.which(exe)
+    path = shutil.which(exe, path=env.get("PATH"))
     if not path:
         return None
     try:
@@ -54,6 +111,7 @@ def _probe_tool_version(exe: str, args: list[str]) -> Optional[str]:
             capture_output=True,
             text=True,
             timeout=2.5,
+            env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         raw = (completed.stdout or "").strip() or (completed.stderr or "").strip()
@@ -64,11 +122,18 @@ def _probe_tool_version(exe: str, args: list[str]) -> Optional[str]:
 
 
 def detect_host_environment(force_refresh: bool = False) -> str:
-    """Detect OS, shell, and installed build toolchains once and cache the summary."""
-    global _ENV_SUMMARY_CACHE
-    if _ENV_SUMMARY_CACHE is not None and not force_refresh:
+    """Detect OS, shell, and installed build toolchains (refreshing Windows registry PATH)."""
+    global _ENV_SUMMARY_CACHE, _ENV_CACHE_TS
+    now = time.monotonic()
+    if (
+        _ENV_SUMMARY_CACHE is not None
+        and not force_refresh
+        and (now - _ENV_CACHE_TS) < _ENV_CACHE_TTL_SEC
+    ):
         return _ENV_SUMMARY_CACHE
 
+    env = _build_fresh_env()
+    search_path = env.get("PATH")
     sys_name = platform.system() or os.name
     sys_rel = platform.release()
     is_win = os.name == "nt"
@@ -84,7 +149,7 @@ def detect_host_environment(force_refresh: bool = False) -> str:
         ("javac", "javac", ["-version"]),
         ("mvn", "mvn", ["-v"]),
         ("gradle", "gradle", ["-v"]),
-        ("python", "python" if shutil.which("python") else "python3", ["--version"]),
+        ("python", "python" if shutil.which("python", path=search_path) else "python3", ["--version"]),
         ("node", "node", ["-v"]),
         ("npm", "npm", ["-v"]),
         ("dotnet", "dotnet", ["--version"]),
@@ -96,13 +161,13 @@ def detect_host_environment(force_refresh: bool = False) -> str:
     installed: list[str] = []
     missing: list[str] = []
     for label, exe, ver_args in probes:
-        ver = _probe_tool_version(exe, ver_args)
+        ver = _probe_tool_version(exe, ver_args, env)
         if ver:
             installed.append(f"- `{label}`: {ver}")
         else:
             missing.append(label)
 
-    java_home = os.environ.get("JAVA_HOME", "").strip()
+    java_home = env.get("JAVA_HOME", "").strip()
     lines = [
         f"- **OS**: {sys_name} {sys_rel}".strip(),
         f"- **Shell (`run_command`)**: {shell_desc}",
@@ -115,6 +180,7 @@ def detect_host_environment(force_refresh: bool = False) -> str:
         lines.append(f"- **NOT on PATH**: {', '.join(f'`{m}`' for m in missing)}")
 
     _ENV_SUMMARY_CACHE = "\n".join(lines)
+    _ENV_CACHE_TS = now
     return _ENV_SUMMARY_CACHE
 
 
@@ -348,6 +414,7 @@ class WorkspaceManager:
         proc = await asyncio.create_subprocess_shell(
             cmd,
             cwd=str(self.root),
+            env=_build_fresh_env(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
