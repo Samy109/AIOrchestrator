@@ -36,6 +36,7 @@ from .prompts import (
     ENGINEER_SYSTEM,
     QA_SYSTEM,
     REVIEW_SYSTEM,
+    append_host_environment,
     build_director_prompt,
     build_engineer_prompt,
     build_qa_prompt,
@@ -43,7 +44,7 @@ from .prompts import (
 )
 from .storage import save_run
 from .tools import ROLE_COMPLETION_TOOL, ROLE_TOOLS
-from .workspace import WorkspaceManager
+from .workspace import WorkspaceManager, detect_host_environment
 
 EventCallback = Callable[[str, dict], Awaitable[None] | None]
 
@@ -453,8 +454,14 @@ class OrchestratorEngine:
         await self._check_gates()
 
         rc = self.config.roles[role]
-        system_prompt = rc.system_prompt_override.strip() or default_system
-        tools = ROLE_TOOLS[role]
+        base_system = rc.system_prompt_override.strip() or default_system
+        env_summary = await asyncio.to_thread(detect_host_environment)
+        system_prompt = append_host_environment(base_system, env_summary)
+        tools = [
+            t
+            for t in ROLE_TOOLS[role]
+            if self.config.allow_shell_commands or t["function"]["name"] != "run_command"
+        ]
         allowed_tool_names = {t["function"]["name"] for t in tools}
         required_tool = ROLE_COMPLETION_TOOL[role]
         max_failures = max(1, int(self.config.max_tool_failures or 3))
@@ -894,6 +901,57 @@ class OrchestratorEngine:
             tool_log.append(f"write_file({rel}, {len(content_str)} chars)")
             await self._append_stream_note(f"\n[Tool] write_file('{rel}') ✓ {len(content_str):,} chars{disk_note}")
             return json.dumps({"status": "ok", "path": rel, "bytes": len(content_str)}), False, False
+
+        if name == "edit_file":
+            rel = str(args.get("path") or "").strip().replace("\\", "/").lstrip("/")
+            target_text = args.get("target")
+            replacement_text = args.get("replacement")
+            if not rel or target_text is None or replacement_text is None:
+                return json.dumps({"error": "edit_file requires 'path', 'target', and 'replacement'"}), True, False
+            try:
+                updated_content, count = self.workspace.edit_file(
+                    rel, str(target_text), str(replacement_text)
+                )
+                ext = rel.rsplit(".", 1)[-1].lower() if "." in rel else ""
+                written_artifacts[rel] = FileArtifact(path=rel, content=updated_content, language=ext)
+                read_counts.pop(rel.lower(), None)
+                await self._emit("files_updated", {"paths": [rel]})
+                tool_log.append(f"edit_file({rel}, {count} edit)")
+                await self._append_stream_note(
+                    f"\n[Tool] edit_file('{rel}') ✓ ({len(updated_content):,} chars)"
+                )
+                return json.dumps({"status": "ok", "path": rel, "edits": count, "bytes": len(updated_content)}), False, False
+            except Exception as exc:
+                await self._append_stream_note(f"\n[Tool] edit_file('{rel}') failed: {exc}")
+                return json.dumps({"error": str(exc)}), False, False
+
+        if name == "run_command":
+            if not self.config.allow_shell_commands:
+                return json.dumps({"error": "Shell commands are disabled in settings."}), True, False
+            cmd = str(args.get("command") or "").strip()
+            if not cmd:
+                return json.dumps({"error": "Missing required argument 'command'"}), True, False
+            await self._append_stream_note(f"\n[Tool] run_command('{cmd}') running...")
+            try:
+                res = await self.workspace.run_command(
+                    cmd,
+                    timeout_sec=self.config.command_timeout_sec,
+                    cancel_event=self._cancel_event,
+                )
+                code = res["exit_code"]
+                if res.get("timed_out"):
+                    status_icon = "✗ timed out"
+                else:
+                    status_icon = "✓" if code == 0 else f"✗ exit {code}"
+                tool_log.append(f"run_command({cmd}) -> exit {code}")
+                await self._append_stream_note(
+                    f"[Tool] run_command('{cmd}') {status_icon} ({res['elapsed_sec']}s)"
+                )
+                await self._emit("files_updated", {"paths": []})
+                return json.dumps(res), False, False
+            except Exception as exc:
+                await self._append_stream_note(f"[Tool] run_command('{cmd}') blocked/error: {exc}")
+                return json.dumps({"error": str(exc)}), False, False
 
         # Incremental Director planning tools
         if name == "set_plan_overview" and plan_draft is not None:

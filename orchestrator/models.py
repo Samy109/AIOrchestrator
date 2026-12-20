@@ -112,6 +112,8 @@ class OrchestratorConfig(BaseModel):
     fallback_model: str = ""  # Empty = auto-pick another installed model
     unload_on_model_switch: bool = True
     write_files_to_disk: bool = True
+    allow_shell_commands: bool = True
+    command_timeout_sec: int = 120
     audio_enabled: bool = True
     audio_volume: float = 0.35
     dark_mode: bool = True

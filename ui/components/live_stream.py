@@ -149,12 +149,15 @@ class LiveStreamPanel:
         </div>
         """
 
-        # Live Thinking / Reasoning stream (auto-expanded & auto-scrolling)
+        # Live Thinking / Reasoning stream (auto-expanded & auto-scrolling; DOM-capped for 60fps smoothness)
         if state.live_thinking_text:
             self.thinking_expansion.set_visibility(True)
             is_thinking_now = is_running and phase == "thinking"
             think_cursor = '<span class="stream-cursor-think"></span>' if is_thinking_now else ""
-            safe_think = html.escape(state.live_thinking_text)
+            raw_think = state.live_thinking_text
+            if len(raw_think) > 28_000:
+                raw_think = "... [earlier thinking truncated in live view — click Copy for full trace]\n\n" + raw_think[-28_000:]
+            safe_think = html.escape(raw_think)
             safe_think = re.sub(
                 r"(─── Turn \d+ ───)",
                 r'<span style="display:inline-block;color:#f59e0b;font-weight:700;letter-spacing:0.04em;">\1</span>',

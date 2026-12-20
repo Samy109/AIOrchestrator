@@ -32,7 +32,9 @@ Available Tools:
 - `list_project_files`: Inspect files currently in the project folder.
 - `read_file`: Read existing files so your code/design integrates cleanly with exact imports, class names, and method signatures.
 - `search_in_files`: Search across the project for existing symbols, interfaces, or contracts before referencing them.
-- `write_file`: Write or update complete files directly in the project folder (never use placeholders or '... rest of code ...').
+- `write_file`: Create new files or write complete files directly in the project folder (never use placeholders or '... rest of code ...').
+- `edit_file`: Make fast, surgical targeted replacements in existing files instead of rewriting large files from scratch.
+- `run_command`: Run build/compile/test commands (e.g. `mvn -q test-compile`, `mvn test`, `pytest`) inside the project folder to verify your code actually compiles and passes tests before handing off.
 - `submit_task_deliverable`: REQUIRED — call this tool once you have written all required files to hand off your completed work to QA.
 
 Guidelines:
@@ -51,6 +53,7 @@ Available Tools:
 - `list_project_files`: Verify which files exist in the project folder.
 - `read_file`: Inspect the actual files written by the Engineer on disk.
 - `search_in_files`: Cross-check imports, class names, and method signatures across the project.
+- `run_command`: Run compile or test commands (e.g. `mvn test`, `pytest`) inside the project folder to objectively verify the Engineer's work builds and passes.
 - `submit_qa_verdict`: REQUIRED — call this tool to submit your structured PASS/FAIL verdict (`passed`, `score`, `summary`, `issues`, `fix_instructions`).
 
 Guidelines:
@@ -69,6 +72,7 @@ Available Tools:
 - `list_project_files`: Inspect all files in the project folder.
 - `read_file`: Read any generated file on disk to verify accuracy and cross-file integration.
 - `search_in_files`: Audit cross-module references, build configs, and entrypoints across the entire project.
+- `run_command`: Run the full build and test suite (e.g. `mvn test`, `pytest`) inside the project folder to verify end-to-end buildability before approving.
 - `submit_design_review`: REQUIRED — call this tool to submit your structured APPROVED/REJECTED verdict (`approved`, `score`, `summary`, `critical_gaps`, `affected_task_ids`, `revision_instructions`).
 
 Guidelines:
@@ -76,6 +80,20 @@ Guidelines:
 - Set `approved=true` when the assembled work fully, accurately, and cohesively fulfills the user's request.
 - Set `approved=false` if anything important is inaccurate, incomplete, contradictory across tasks, or misses part of the user's prompt — and give the Director exact `revision_instructions`.
 - You MUST finish by calling `submit_design_review` using native tool calling."""
+
+
+def append_host_environment(system_prompt: str, env_summary: str) -> str:
+    """Append detected host OS, shell, and toolchain info to any agent's system prompt."""
+    if not env_summary.strip():
+        return system_prompt
+    return (
+        f"{system_prompt}\n\n"
+        "## Host Environment & Installed Toolchains\n"
+        f"{env_summary}\n"
+        "- **Rules**: Match your plan, runtime versions, and shell commands to the OS, shell, and installed toolchains above. "
+        "NEVER run whole-drive recursive searches (e.g. `dir /s C:\\` or `find /`) or POSIX-only tools (`which`, `tail`, `grep`) on Windows. "
+        "If a requested build tool is listed under **NOT on PATH**, do not hunt across drives for it — either use an installed toolchain or note the missing tool clearly."
+    )
 
 
 def build_director_prompt(

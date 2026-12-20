@@ -1,12 +1,146 @@
 """Safe project folder management, disk file writing, tree inspection, and diffs."""
 from __future__ import annotations
 
+import asyncio
 import difflib
 import os
+import platform
+import re
+import shutil
+import subprocess
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from .models import FileArtifact
+
+_ENV_SUMMARY_CACHE: Optional[str] = None
+
+_BLOCKED_SCAN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\bdir\b[^\n&|;]*\/s\b[^\n&|;]*[a-z]:\\", re.IGNORECASE),
+        "whole-drive recursive 'dir /s' scan",
+    ),
+    (
+        re.compile(r"\bdir\b[^\n&|;]*[a-z]:\\[^\n&|;]*\/s\b", re.IGNORECASE),
+        "whole-drive recursive 'dir /s' scan",
+    ),
+    (
+        re.compile(r"\bwhere\b[^\n&|;]*\/r\s+[\"\']?[a-z]:\\", re.IGNORECASE),
+        "whole-drive recursive 'where /r' scan",
+    ),
+    (
+        re.compile(
+            r"\b(?:get-childitem|gci|ls)\b[^\n&|;]*-r(?:ecurse)?\b[^\n&|;]*[a-z]:\\",
+            re.IGNORECASE,
+        ),
+        "whole-drive recursive PowerShell scan",
+    ),
+    (
+        re.compile(r"\bfind\s+(?:/(?:\s|$)|~(?:\s|$))", re.IGNORECASE),
+        "root/home recursive 'find' scan",
+    ),
+)
+
+
+def _probe_tool_version(exe: str, args: list[str]) -> Optional[str]:
+    """Return a concise single-line version string for an executable on PATH, or None."""
+    path = shutil.which(exe)
+    if not path:
+        return None
+    try:
+        completed = subprocess.run(
+            [path, *args],
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        raw = (completed.stdout or "").strip() or (completed.stderr or "").strip()
+        first_line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
+        return first_line[:120] if first_line else f"available ({path})"
+    except Exception:
+        return f"available ({path})"
+
+
+def detect_host_environment(force_refresh: bool = False) -> str:
+    """Detect OS, shell, and installed build toolchains once and cache the summary."""
+    global _ENV_SUMMARY_CACHE
+    if _ENV_SUMMARY_CACHE is not None and not force_refresh:
+        return _ENV_SUMMARY_CACHE
+
+    sys_name = platform.system() or os.name
+    sys_rel = platform.release()
+    is_win = os.name == "nt"
+    shell_desc = (
+        "Windows cmd.exe (use Windows cmd syntax: `where`, `dir`, `&`; "
+        "do NOT use POSIX commands like `which`, `tail`, `head`, `grep`, or `ls`)"
+        if is_win
+        else "/bin/sh (POSIX shell)"
+    )
+
+    probes: list[tuple[str, str, list[str]]] = [
+        ("java", "java", ["-version"]),
+        ("javac", "javac", ["-version"]),
+        ("mvn", "mvn", ["-v"]),
+        ("gradle", "gradle", ["-v"]),
+        ("python", "python" if shutil.which("python") else "python3", ["--version"]),
+        ("node", "node", ["-v"]),
+        ("npm", "npm", ["-v"]),
+        ("dotnet", "dotnet", ["--version"]),
+        ("cargo", "cargo", ["--version"]),
+        ("go", "go", ["version"]),
+        ("git", "git", ["--version"]),
+    ]
+
+    installed: list[str] = []
+    missing: list[str] = []
+    for label, exe, ver_args in probes:
+        ver = _probe_tool_version(exe, ver_args)
+        if ver:
+            installed.append(f"- `{label}`: {ver}")
+        else:
+            missing.append(label)
+
+    java_home = os.environ.get("JAVA_HOME", "").strip()
+    lines = [
+        f"- **OS**: {sys_name} {sys_rel}".strip(),
+        f"- **Shell (`run_command`)**: {shell_desc}",
+    ]
+    if java_home:
+        lines.append(f"- **`JAVA_HOME`**: `{java_home}`")
+    lines.append("- **Installed on PATH**:")
+    lines.extend(f"  {item}" for item in installed) if installed else lines.append("  - (none detected)")
+    if missing:
+        lines.append(f"- **NOT on PATH**: {', '.join(f'`{m}`' for m in missing)}")
+
+    _ENV_SUMMARY_CACHE = "\n".join(lines)
+    return _ENV_SUMMARY_CACHE
+
+
+async def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
+    """Force-terminate a subprocess and all of its children (especially cmd.exe trees on Windows)."""
+    if proc.returncode is not None:
+        return
+    if os.name == "nt" and proc.pid:
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill",
+                "/T",
+                "/F",
+                "/PID",
+                str(proc.pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(killer.communicate(), timeout=5.0)
+        except Exception:
+            pass
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
 
 class WorkspaceManager:
@@ -76,6 +210,22 @@ class WorkspaceManager:
         target = self._safe_resolve(filename)
         self._atomic_write(target, content)
         return target.relative_to(self.root).as_posix()
+
+    def edit_file(self, relative_path: str, target_text: str, replacement_text: str) -> tuple[str, int]:
+        """Atomically replace exact target_text with replacement_text inside an existing file."""
+        target = self._safe_resolve(relative_path)
+        if not target.exists() or not target.is_file():
+            raise FileNotFoundError(f"File not found: {relative_path}")
+        if not target_text:
+            raise ValueError("'target' must be a non-empty string.")
+        original = target.read_text(encoding="utf-8", errors="replace")
+        if target_text not in original:
+            raise ValueError(
+                f"Target snippet not found in '{relative_path}'. Call read_file to verify exact text and whitespace."
+            )
+        updated = original.replace(target_text, replacement_text, 1)
+        self._atomic_write(target, updated)
+        return updated, 1
 
     def list_files(self, max_files: int = 500) -> list[dict[str, str | int]]:
         """List files inside the project folder (skipping hidden/venv/node_modules)."""
@@ -154,6 +304,125 @@ class WorkspaceManager:
         if not files:
             return "(empty project folder)"
         return "\n".join(f"- {f['path']} ({f['size']} bytes)" for f in files)
+
+    async def run_command(
+        self,
+        command: str,
+        timeout_sec: int = 120,
+        max_output_chars: int = 10_000,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> dict[str, Any]:
+        """Run a build/test command strictly inside the project folder with timeout, cancel, and output cap."""
+        if not self.root or not self.root.exists():
+            raise RuntimeError("No project folder selected.")
+        cmd = command.strip()
+        if not cmd:
+            raise ValueError("Empty command.")
+
+        low = cmd.lower()
+        blocked_patterns = (
+            "rm -rf /",
+            "rm -rf ~",
+            "format ",
+            "shutdown",
+            "restart-computer",
+            "del /s /q c:\\",
+            "rd /s /q c:\\",
+            "rmdir /s /q c:\\",
+        )
+        for bad in blocked_patterns:
+            if bad in low:
+                raise ValueError(f"Blocked unsafe command pattern: '{bad}'")
+
+        for pattern, reason in _BLOCKED_SCAN_PATTERNS:
+            if pattern.search(cmd):
+                raise ValueError(
+                    f"Blocked {reason}. Only run commands inside the project folder; "
+                    "use the Host Environment section to see installed tools instead of scanning drives."
+                )
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Run stopped by user")
+
+        start = time.perf_counter()
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=str(self.root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        timed_out = False
+        out_b = b""
+        err_b = b""
+
+        comm_task = asyncio.create_task(proc.communicate())
+        cancel_task: Optional[asyncio.Task[bool]] = (
+            asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+        )
+        wait_set: set[asyncio.Task[Any]] = {comm_task}
+        if cancel_task is not None:
+            wait_set.add(cancel_task)
+
+        try:
+            done, _ = await asyncio.wait(
+                wait_set,
+                timeout=max(5, int(timeout_sec)),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancel_task is not None and cancel_task in done:
+                await _kill_process_tree(proc)
+                comm_task.cancel()
+                try:
+                    await asyncio.wait_for(comm_task, timeout=2.0)
+                except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                    pass
+                raise asyncio.CancelledError("Run stopped by user")
+
+            if comm_task in done:
+                out_b, err_b = comm_task.result()
+            else:
+                timed_out = True
+                await _kill_process_tree(proc)
+                try:
+                    out_b, err_b = await asyncio.wait_for(comm_task, timeout=5.0)
+                except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                    comm_task.cancel()
+                    out_b, err_b = b"", b""
+        except asyncio.CancelledError:
+            await _kill_process_tree(proc)
+            if not comm_task.done():
+                comm_task.cancel()
+            raise
+        finally:
+            if cancel_task is not None and not cancel_task.done():
+                cancel_task.cancel()
+                try:
+                    await cancel_task
+                except asyncio.CancelledError:
+                    pass
+
+        elapsed = round(time.perf_counter() - start, 2)
+        stdout = out_b.decode("utf-8", errors="replace")
+        stderr = err_b.decode("utf-8", errors="replace")
+        if timed_out and not stderr.strip():
+            stderr = f"Command timed out after {elapsed}s and was terminated."
+
+        def _clip(text: str, limit: int) -> str:
+            if len(text) <= limit:
+                return text
+            head = limit // 3
+            tail = limit - head
+            return text[:head] + "\n... [output truncated] ...\n" + text[-tail:]
+
+        return {
+            "command": cmd,
+            "cwd": str(self.root),
+            "exit_code": -1 if timed_out else int(proc.returncode or 0),
+            "timed_out": timed_out,
+            "elapsed_sec": elapsed,
+            "stdout": _clip(stdout, max_output_chars),
+            "stderr": _clip(stderr, max_output_chars // 2),
+        }
 
 
 def compute_unified_diff(

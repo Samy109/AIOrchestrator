@@ -38,6 +38,7 @@ class ModelConfigDialog:
         self.fallback_model_select = None
         self.unload_switch = None
         self.write_disk_switch = None
+        self.shell_cmd_switch = None
         self.status_label = None
         self.roles_container = None
 
@@ -145,6 +146,10 @@ class ModelConfigDialog:
                     self.unload_switch = ui.switch(
                         "Unload previous model from VRAM on switch",
                         value=self.config.unload_on_model_switch,
+                    )
+                    self.shell_cmd_switch = ui.switch(
+                        "Allow build/test commands (run_command)",
+                        value=self.config.allow_shell_commands,
                     )
                     with ui.row().classes("items-center gap-2"):
                         ui.icon("volume_up", size="18px").classes("text-studio-muted")
@@ -327,6 +332,8 @@ class ModelConfigDialog:
         self.config.write_files_to_disk = bool(self.write_disk_switch.value)
         if self.unload_switch is not None:
             self.config.unload_on_model_switch = bool(self.unload_switch.value)
+        if self.shell_cmd_switch is not None:
+            self.config.allow_shell_commands = bool(self.shell_cmd_switch.value)
         if self.volume_slider is not None and self.volume_slider.value is not None:
             self.config.audio_volume = float(self.volume_slider.value)
 

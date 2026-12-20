@@ -59,7 +59,7 @@ TOOL_WRITE_FILE: dict[str, Any] = {
     "function": {
         "name": "write_file",
         "description": (
-            "Write or overwrite a complete file inside the project folder. "
+            "Create a new file or completely overwrite a file inside the project folder. "
             "Always provide full, runnable file contents with no placeholders."
         ),
         "parameters": {
@@ -75,6 +75,59 @@ TOOL_WRITE_FILE: dict[str, Any] = {
                 },
             },
             "required": ["path", "content"],
+        },
+    },
+}
+
+TOOL_EDIT_FILE: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "edit_file",
+        "description": (
+            "Make a fast, surgical edit to an existing file by replacing an exact target snippet "
+            "with replacement text — much faster and safer than rewriting large files with write_file."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Relative path of the existing file to edit.",
+                },
+                "target": {
+                    "type": "string",
+                    "description": "Exact existing text snippet to replace (include surrounding lines for uniqueness).",
+                },
+                "replacement": {
+                    "type": "string",
+                    "description": "Exact replacement text.",
+                },
+            },
+            "required": ["path", "target", "replacement"],
+        },
+    },
+}
+
+TOOL_RUN_COMMAND: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "run_command",
+        "description": (
+            "Execute a build, compile, lint, or test shell command strictly inside the project folder "
+            "(e.g. 'mvn -q test-compile', 'mvn test', 'pytest', 'python -m unittest'). "
+            "Uses the host shell shown in Host Environment (cmd.exe on Windows, /bin/sh on POSIX). "
+            "Never run whole-drive recursive searches or scan outside the project folder. "
+            "Returns exit_code, timed_out, elapsed_sec, stdout, and stderr."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "Shell command (matching the host OS/shell) to run inside the project folder.",
+                },
+            },
+            "required": ["command"],
         },
     },
 }
@@ -264,9 +317,29 @@ ROLE_TOOLS: dict[AgentRole, list[dict[str, Any]]] = {
         TOOL_ADD_DESIGN_TASK,
         TOOL_FINALIZE_DESIGN_PLAN,
     ],
-    AgentRole.ENGINEER: [TOOL_LIST_FILES, TOOL_READ_FILE, TOOL_SEARCH_FILES, TOOL_WRITE_FILE, TOOL_SUBMIT_TASK_DELIVERABLE],
-    AgentRole.QA: [TOOL_LIST_FILES, TOOL_READ_FILE, TOOL_SEARCH_FILES, TOOL_SUBMIT_QA_VERDICT],
-    AgentRole.REVIEW: [TOOL_LIST_FILES, TOOL_READ_FILE, TOOL_SEARCH_FILES, TOOL_SUBMIT_DESIGN_REVIEW],
+    AgentRole.ENGINEER: [
+        TOOL_LIST_FILES,
+        TOOL_READ_FILE,
+        TOOL_SEARCH_FILES,
+        TOOL_WRITE_FILE,
+        TOOL_EDIT_FILE,
+        TOOL_RUN_COMMAND,
+        TOOL_SUBMIT_TASK_DELIVERABLE,
+    ],
+    AgentRole.QA: [
+        TOOL_LIST_FILES,
+        TOOL_READ_FILE,
+        TOOL_SEARCH_FILES,
+        TOOL_RUN_COMMAND,
+        TOOL_SUBMIT_QA_VERDICT,
+    ],
+    AgentRole.REVIEW: [
+        TOOL_LIST_FILES,
+        TOOL_READ_FILE,
+        TOOL_SEARCH_FILES,
+        TOOL_RUN_COMMAND,
+        TOOL_SUBMIT_DESIGN_REVIEW,
+    ],
 }
 
 ROLE_COMPLETION_TOOL: dict[AgentRole, str] = {
