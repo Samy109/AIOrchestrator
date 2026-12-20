@@ -198,6 +198,7 @@ class DesignPlan(BaseModel):
     architecture: str = ""
     tasks: list[DesignTask] = Field(default_factory=list)
     cycle: int = 1
+    plan_finalized: bool = False
 
 
 class TelemetrySnapshot(BaseModel):

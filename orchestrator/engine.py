@@ -297,7 +297,64 @@ class OrchestratorEngine:
         save_run(self.state)
         await self._emit("state")
 
-        self._task = asyncio.create_task(self._run_pipeline())
+        self._task = asyncio.create_task(self._run_pipeline(resume_existing_plan=False))
+
+    @property
+    def can_resume_run(self) -> bool:
+        return (
+            not self.is_running
+            and self.state.status in (RunStatus.ERROR, RunStatus.STOPPED)
+            and bool(self.state.prompt.strip())
+        )
+
+    def resume_target_label(self) -> str:
+        """Human-readable label describing the exact point a stopped/errored run will resume from."""
+        plan = self.state.plan
+        if not plan or not plan.tasks:
+            return "Resume Director"
+        # Backward-compat: older saved plans without plan_finalized flag are considered finalized if any task ran
+        is_finalized = plan.plan_finalized or any(
+            t.status != TaskStatus.PENDING or bool(t.current_output) for t in plan.tasks
+        )
+        if not is_finalized:
+            return "Resume Director"
+        if self.state.review_history:
+            last_rev = self.state.review_history[-1]
+            if last_rev.cycle == plan.cycle and not last_rev.approved:
+                return f"Resume Director (Cycle {plan.cycle + 1})"
+        next_t = next((t for t in plan.tasks if t.status != TaskStatus.PASSED), None)
+        if not next_t:
+            return "Resume Final Review"
+        if next_t.status == TaskStatus.QA_REVIEW and next_t.current_output:
+            return f"Resume QA ({next_t.id})"
+        return f"Resume {next_t.id}"
+
+    async def resume_from_saved_state(self) -> None:
+        """Resume an errored or stopped run from its first non-PASSED task without redoing completed tasks."""
+        if not self.can_resume_run:
+            raise ValueError("No resumable stopped or errored run is loaded.")
+        err = self.validate_before_start(self.state.prompt)
+        if err:
+            raise ValueError(err)
+
+        self.ollama.set_base_url(self.config.ollama_url)
+        if self.state.project_folder:
+            self.workspace.set_folder(self.state.project_folder, create_if_missing=True)
+
+        self._cancel_event.clear()
+        self._resume_event.set()
+        self._force_approve = False
+        self._pending_guidance.clear()
+        self._run_start_time = time.perf_counter() - float(self.state.telemetry.elapsed_sec or 0.0)
+        self._last_tps_sample_time = 0.0
+
+        self.state.status = RunStatus.RUNNING
+        self.state.error_message = ""
+        self.state.telemetry.phase = "loading_model"
+        save_run(self.state)
+        await self._emit("state")
+
+        self._task = asyncio.create_task(self._run_pipeline(resume_existing_plan=True))
 
     async def _check_gates(self) -> None:
         if self._cancel_event.is_set():
@@ -354,15 +411,15 @@ class OrchestratorEngine:
         if self._estimate_messages_tokens(messages) <= budget:
             return messages
 
-        # Pass 1: Compact older large tool outputs (e.g. read_file results older than the last 4 messages)
+        # Pass 1: Compact older large tool outputs (e.g. read_file results older than the last 6 messages)
         trimmed = [dict(m) for m in messages]
-        for idx in range(2, max(2, len(trimmed) - 4)):
+        for idx in range(2, max(2, len(trimmed) - 6)):
             m = trimmed[idx]
             raw_content = str(m.get("content") or "")
             if m.get("role") == "tool" and len(raw_content) > 800:
                 stub: dict[str, Any] = {
-                    "status": "compacted",
-                    "note": "Earlier tool output compacted to fit context; call read_file again if needed.",
+                    "status": "already_read",
+                    "note": "Earlier read_file output omitted for context budget (file unchanged). Do NOT re-read it; use your findings and proceed.",
                 }
                 try:
                     parsed = json.loads(raw_content)
@@ -408,6 +465,7 @@ class OrchestratorEngine:
         tried_models: set[str] = {current_model}
 
         written_artifacts: dict[str, FileArtifact] = {}
+        read_counts: dict[str, int] = {}
         plan_draft: Optional[DesignPlan] = (
             DesignPlan(cycle=self.state.macro_cycle) if role == AgentRole.DIRECTOR else None
         )
@@ -441,11 +499,23 @@ class OrchestratorEngine:
         ]
 
         consecutive_failures = 0
-        max_total_turns = 40
+        max_total_turns = 24 if role in (AgentRole.QA, AgentRole.REVIEW) else 45
         thinking_turn_idx = 0
 
-        for _turn in range(max_total_turns):
+        for turn_idx in range(max_total_turns):
             await self._check_gates()
+
+            turns_left = max_total_turns - turn_idx
+            if turns_left in (4, 2):
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[TURN BUDGET WARNING] Only {turns_left} turn(s) remaining. "
+                            f"Stop reading files and immediately invoke `{required_tool}` with your final result."
+                        ),
+                    }
+                )
 
             self.state.telemetry.active_model = current_model
             self.state.telemetry.active_tool = ""
@@ -628,6 +698,7 @@ class OrchestratorEngine:
                             tc.arguments,
                             required_tool,
                             written_artifacts,
+                            read_counts,
                             plan_draft,
                             tool_log,
                             expected_target_files=expected_target_files,
@@ -753,6 +824,7 @@ class OrchestratorEngine:
         args: dict[str, Any],
         required_tool: str,
         written_artifacts: dict[str, FileArtifact],
+        read_counts: dict[str, int],
         plan_draft: Optional[DesignPlan],
         tool_log: list[str],
         expected_target_files: Optional[list[str]] = None,
@@ -774,6 +846,15 @@ class OrchestratorEngine:
                 err_msg = f"File not found: '{rel}'.{hint}"
                 await self._append_stream_note(f"\n[Tool] read_file('{rel}') → not found{hint}")
                 return json.dumps({"error": err_msg, "suggestions": suggestions}), False, False
+            norm_key = rel.replace("\\", "/").lstrip("/").lower()
+            read_counts[norm_key] = read_counts.get(norm_key, 0) + 1
+            if read_counts[norm_key] >= 3:
+                note = (
+                    f"You have already read '{rel}' {read_counts[norm_key] - 1} times in this turn and it has not changed. "
+                    f"Do NOT re-read it again — use what you already know and call `{required_tool}` now."
+                )
+                await self._append_stream_note(f"\n[Loop Guard] Blocked redundant re-read of '{rel}'")
+                return json.dumps({"status": "already_read", "note": note}), False, False
             try:
                 content = self.workspace.read_file(rel)
                 tool_log.append(f"read_file({rel}) -> {len(content)} chars")
@@ -800,6 +881,7 @@ class OrchestratorEngine:
             ext = rel.rsplit(".", 1)[-1].lower() if "." in rel else ""
             art = FileArtifact(path=rel, content=content_str, language=ext)
             written_artifacts[rel] = art
+            read_counts.pop(rel.lower(), None)
 
             wrote_disk = False
             if self.config.write_files_to_disk and self.workspace.root:
@@ -869,6 +951,7 @@ class OrchestratorEngine:
                     )
                 if not plan_draft.title:
                     plan_draft.title = "Design Plan"
+                plan_draft.plan_finalized = True
                 tool_log.append(f"finalize_design_plan({len(plan_draft.tasks)} tasks)")
                 await self._append_stream_note(
                     f"\n[Tool] finalize_design_plan() ✓ {len(plan_draft.tasks)} task(s) locked in"
@@ -959,73 +1042,95 @@ class OrchestratorEngine:
             ),
         )
 
-    async def _run_pipeline(self) -> None:
+    async def _run_pipeline(self, resume_existing_plan: bool = False) -> None:
         try:
-            last_review: Optional[ReviewVerdict] = None
-            previous_plan: Optional[DesignPlan] = None
+            last_review: Optional[ReviewVerdict] = (
+                self.state.review_history[-1] if (resume_existing_plan and self.state.review_history) else None
+            )
+            previous_plan: Optional[DesignPlan] = self.state.plan if resume_existing_plan else None
+            start_cycle = max(1, self.state.macro_cycle) if resume_existing_plan else 1
 
-            for cycle in range(1, self.config.max_macro_cycles + 1):
+            # Determine whether the existing plan is finalized or needs Director (re)planning
+            skip_director_first_cycle = False
+            if resume_existing_plan and self.state.plan and self.state.plan.tasks:
+                plan_obj = self.state.plan
+                is_finalized = plan_obj.plan_finalized or any(
+                    t.status != TaskStatus.PENDING or bool(t.current_output) for t in plan_obj.tasks
+                )
+                if last_review and last_review.cycle == plan_obj.cycle and not last_review.approved:
+                    # Last review rejected this cycle -> advance to next cycle Director replan
+                    start_cycle = plan_obj.cycle + 1
+                    skip_director_first_cycle = False
+                elif is_finalized:
+                    skip_director_first_cycle = True
+
+            for cycle in range(start_cycle, self.config.max_macro_cycles + 1):
                 await self._check_gates()
                 self.state.macro_cycle = cycle
                 self.state.active_task_id = None
                 self.state.active_task_index = -1
 
                 # ── 1. DIRECTOR: Create or revise Design Plan ──────────────
-                ws_tree = self.workspace.tree_summary()
-                director_prompt = build_director_prompt(
-                    user_prompt=self.state.prompt,
-                    workspace_tree=ws_tree,
-                    cycle=cycle,
-                    previous_plan=previous_plan,
-                    review_verdict=last_review,
-                    user_guidance=self._consume_guidance(),
-                )
-                d_title = (
-                    f"Cycle {cycle} · Director creating Design Plan"
-                    if cycle == 1
-                    else f"Cycle {cycle} · Director revising Design Plan"
-                )
-                d_res = await self._invoke_role_with_tools(
-                    AgentRole.DIRECTOR, DIRECTOR_SYSTEM, director_prompt, d_title
-                )
-                plan = d_res.built_plan
-                if plan is None or not plan.tasks:
-                    raise RuntimeError("Director finalized plan without adding any tasks.")
+                if skip_director_first_cycle and cycle == start_cycle and self.state.plan and self.state.plan.tasks:
+                    plan = self.state.plan
+                    previous_plan = plan
+                    skip_director_first_cycle = False
+                else:
+                    ws_tree = self.workspace.tree_summary()
+                    director_prompt = build_director_prompt(
+                        user_prompt=self.state.prompt,
+                        workspace_tree=ws_tree,
+                        cycle=cycle,
+                        previous_plan=previous_plan,
+                        review_verdict=last_review,
+                        user_guidance=self._consume_guidance(),
+                    )
+                    d_title = (
+                        f"Cycle {cycle} · Director creating Design Plan"
+                        if cycle == 1
+                        else f"Cycle {cycle} · Director revising Design Plan"
+                    )
+                    d_res = await self._invoke_role_with_tools(
+                        AgentRole.DIRECTOR, DIRECTOR_SYSTEM, director_prompt, d_title
+                    )
+                    plan = d_res.built_plan
+                    if plan is None or not plan.tasks:
+                        raise RuntimeError("Director finalized plan without adding any tasks.")
 
-                # Carry over passed tasks if revising and task wasn't flagged affected;
-                # preserve prior revisions on affected tasks so cross-cycle diffs work too.
-                if previous_plan and last_review:
-                    prev_by_id = {t.id: t for t in previous_plan.tasks}
-                    affected_set = set(last_review.affected_task_ids)
-                    for t in plan.tasks:
-                        old = prev_by_id.get(t.id)
-                        if not old:
-                            continue
-                        t.revisions = list(old.revisions)
-                        t.qa_history = list(old.qa_history)
-                        if old.status == TaskStatus.PASSED and affected_set and t.id not in affected_set:
-                            t.current_output = old.current_output
-                            t.current_files = old.current_files
-                            t.qa_iteration = old.qa_iteration
-                            t.status = TaskStatus.PASSED
+                    # Carry over passed tasks if revising and task wasn't flagged affected;
+                    # preserve prior revisions on affected tasks so cross-cycle diffs work too.
+                    if previous_plan and last_review:
+                        prev_by_id = {t.id: t for t in previous_plan.tasks}
+                        affected_set = set(last_review.affected_task_ids)
+                        for t in plan.tasks:
+                            old = prev_by_id.get(t.id)
+                            if not old:
+                                continue
+                            t.revisions = list(old.revisions)
+                            t.qa_history = list(old.qa_history)
+                            if old.status == TaskStatus.PASSED and affected_set and t.id not in affected_set:
+                                t.current_output = old.current_output
+                                t.current_files = old.current_files
+                                t.qa_iteration = old.qa_iteration
+                                t.status = TaskStatus.PASSED
 
-                self.state.plan = plan
-                previous_plan = plan
-                plan_md = (
-                    f"**{plan.title}**\n\n{plan.summary}\n\n"
-                    + "\n".join(f"- **{t.id}**: {t.title}" for t in plan.tasks)
-                )
-                self._add_feed(
-                    AgentRole.DIRECTOR,
-                    d_res.model_used,
-                    f"Design Plan (Cycle {cycle}): {plan.title}",
-                    f"{len(plan.tasks)} tasks planned · {plan.summary[:150]}",
-                    d_res.metrics,
-                    content_override=d_res.metrics.content or plan_md,
-                    cycle=cycle,
-                )
-                save_run(self.state)
-                await self._emit("state")
+                    self.state.plan = plan
+                    previous_plan = plan
+                    plan_md = (
+                        f"**{plan.title}**\n\n{plan.summary}\n\n"
+                        + "\n".join(f"- **{t.id}**: {t.title}" for t in plan.tasks)
+                    )
+                    self._add_feed(
+                        AgentRole.DIRECTOR,
+                        d_res.model_used,
+                        f"Design Plan (Cycle {cycle}): {plan.title}",
+                        f"{len(plan.tasks)} tasks planned · {plan.summary[:150]}",
+                        d_res.metrics,
+                        content_override=d_res.metrics.content or plan_md,
+                        cycle=cycle,
+                    )
+                    save_run(self.state)
+                    await self._emit("state")
 
                 # ── 2 & 3. ENGINEER <-> QA LOOP FOR EACH TASK ─────────────
                 for idx, task in enumerate(plan.tasks):
@@ -1034,87 +1139,118 @@ class OrchestratorEngine:
 
                     self.state.active_task_id = task.id
                     self.state.active_task_index = idx
-                    qa_feedback: Optional[QAVerdict] = None
+                    qa_feedback: Optional[QAVerdict] = (
+                        task.qa_history[-1]
+                        if (task.qa_history and not task.qa_history[-1].passed)
+                        else None
+                    )
                     self._force_approve = False
 
-                    for qa_iter in range(1, self.config.max_qa_loops + 1):
+                    # If resuming a task that already finished Engineering and was in QA_REVIEW,
+                    # jump directly to QA Audit instead of re-running Engineer!
+                    resume_at_qa = (
+                        task.status == TaskStatus.QA_REVIEW and bool(task.current_output)
+                    )
+                    if resume_at_qa:
+                        start_qa_iter = max(1, task.qa_iteration)
+                    elif qa_feedback and task.qa_iteration > 0:
+                        start_qa_iter = min(self.config.max_qa_loops, task.qa_iteration + 1)
+                    else:
+                        start_qa_iter = 1
+
+                    for qa_iter in range(start_qa_iter, self.config.max_qa_loops + 1):
                         await self._check_gates()
                         task.qa_iteration = qa_iter
-                        task.status = TaskStatus.ENGINEERING if qa_iter == 1 else TaskStatus.REVISING
-                        await self._emit("state")
 
-                        completed_tasks = [
-                            t for t in plan.tasks if t.id != task.id and t.current_output
-                        ]
-                        eng_prompt = build_engineer_prompt(
-                            user_prompt=self.state.prompt,
-                            plan=plan,
-                            task=task,
-                            completed_tasks=completed_tasks,
-                            workspace_tree=self.workspace.tree_summary(),
-                            qa_feedback=qa_feedback,
-                            user_guidance=self._consume_guidance(),
-                        )
-                        e_title = (
-                            f"Cycle {cycle} · {task.id}: {task.title} · Engineer (Iter {qa_iter})"
-                        )
-                        e_res = await self._invoke_role_with_tools(
-                            AgentRole.ENGINEER,
-                            ENGINEER_SYSTEM,
-                            eng_prompt,
-                            e_title,
-                            expected_target_files=task.target_files,
-                        )
+                        if resume_at_qa:
+                            resume_at_qa = False
+                            full_output = task.current_output
+                            revision = (
+                                task.revisions[-1]
+                                if task.revisions
+                                else TaskRevision(
+                                    iteration=qa_iter,
+                                    cycle=cycle,
+                                    output_markdown=full_output,
+                                    files=list(task.current_files),
+                                )
+                            )
+                        else:
+                            task.status = TaskStatus.ENGINEERING if qa_iter == 1 else TaskStatus.REVISING
+                            await self._emit("state")
 
-                        # Merge newly written artifacts with prior files from earlier iterations of this task
-                        merged_files: dict[str, FileArtifact] = {
-                            f.path: f for f in task.current_files
-                        }
-                        for art in e_res.written_artifacts:
-                            merged_files[art.path] = art
-                        artifacts = list(merged_files.values())
-
-                        deliverable_md = str(
-                            (e_res.completion_args or {}).get("deliverable_markdown")
-                            or (e_res.completion_args or {}).get("summary")
-                            or ""
-                        )
-
-                        # Append concise file code blocks to deliverable_md so Revision Diffs show file changes too!
-                        full_output = deliverable_md
-                        if artifacts:
-                            file_sections = [
-                                f"\n\n#### `{a.path}`\n```{a.language}\n{a.content}\n```"
-                                for a in artifacts
-                                if a.path not in deliverable_md or a.content[:60] not in deliverable_md
+                            completed_tasks = [
+                                t for t in plan.tasks if t.id != task.id and t.current_output
                             ]
-                            if file_sections:
-                                full_output = deliverable_md + "".join(file_sections)
+                            eng_prompt = build_engineer_prompt(
+                                user_prompt=self.state.prompt,
+                                plan=plan,
+                                task=task,
+                                completed_tasks=completed_tasks,
+                                workspace_tree=self.workspace.tree_summary(),
+                                qa_feedback=qa_feedback,
+                                user_guidance=self._consume_guidance(),
+                            )
+                            e_title = (
+                                f"Cycle {cycle} · {task.id}: {task.title} · Engineer (Iter {qa_iter})"
+                            )
+                            e_res = await self._invoke_role_with_tools(
+                                AgentRole.ENGINEER,
+                                ENGINEER_SYSTEM,
+                                eng_prompt,
+                                e_title,
+                                expected_target_files=task.target_files,
+                            )
 
-                        task.current_output = full_output
-                        task.current_files = artifacts
+                            # Merge newly written artifacts with prior files from earlier iterations of this task
+                            merged_files: dict[str, FileArtifact] = {
+                                f.path: f for f in task.current_files
+                            }
+                            for art in e_res.written_artifacts:
+                                merged_files[art.path] = art
+                            artifacts = list(merged_files.values())
 
-                        revision = TaskRevision(
-                            iteration=qa_iter,
-                            cycle=cycle,
-                            output_markdown=full_output,
-                            files=artifacts,
-                        )
-                        task.revisions.append(revision)
+                            deliverable_md = str(
+                                (e_res.completion_args or {}).get("deliverable_markdown")
+                                or (e_res.completion_args or {}).get("summary")
+                                or ""
+                            )
 
-                        files_note = f" · {len(artifacts)} file(s)" if artifacts else ""
-                        self._add_feed(
-                            AgentRole.ENGINEER,
-                            e_res.model_used,
-                            f"{task.id}: {task.title} (Iter {qa_iter})",
-                            f"Delivered {e_res.metrics.completion_tokens} tokens @ {e_res.metrics.tokens_per_sec:.1f} tok/s{files_note}",
-                            e_res.metrics,
-                            content_override=full_output,
-                            cycle=cycle,
-                            task_id=task.id,
-                            iteration=qa_iter,
-                        )
-                        save_run(self.state)
+                            # Append concise file code blocks to deliverable_md so Revision Diffs show file changes too!
+                            full_output = deliverable_md
+                            if artifacts:
+                                file_sections = [
+                                    f"\n\n#### `{a.path}`\n```{a.language}\n{a.content}\n```"
+                                    for a in artifacts
+                                    if a.path not in deliverable_md or a.content[:60] not in deliverable_md
+                                ]
+                                if file_sections:
+                                    full_output = deliverable_md + "".join(file_sections)
+
+                            task.current_output = full_output
+                            task.current_files = artifacts
+
+                            revision = TaskRevision(
+                                iteration=qa_iter,
+                                cycle=cycle,
+                                output_markdown=full_output,
+                                files=artifacts,
+                            )
+                            task.revisions.append(revision)
+
+                            files_note = f" · {len(artifacts)} file(s)" if artifacts else ""
+                            self._add_feed(
+                                AgentRole.ENGINEER,
+                                e_res.model_used,
+                                f"{task.id}: {task.title} (Iter {qa_iter})",
+                                f"Delivered {e_res.metrics.completion_tokens} tokens @ {e_res.metrics.tokens_per_sec:.1f} tok/s{files_note}",
+                                e_res.metrics,
+                                content_override=full_output,
+                                cycle=cycle,
+                                task_id=task.id,
+                                iteration=qa_iter,
+                            )
+                            save_run(self.state)
 
                         if self._force_approve:
                             self._force_approve = False

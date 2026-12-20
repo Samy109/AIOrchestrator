@@ -6,7 +6,7 @@ from pathlib import Path
 from nicegui import app, ui
 
 from orchestrator.engine import OrchestratorEngine
-from orchestrator.models import AgentRole, RunStatus
+from orchestrator.models import AgentRole, RunStatus, TaskStatus
 from orchestrator.ollama_client import OllamaClient
 from orchestrator.storage import list_runs, load_config, load_run, save_config
 from orchestrator.workspace import WorkspaceManager
@@ -243,6 +243,21 @@ async def studio_page() -> None:
                         on_click=start_run,
                     ).props("color=primary unelevated").classes("w-full font-semibold")
 
+                    async def resume_saved_run() -> None:
+                        try:
+                            await _engine.resume_from_saved_state()
+                            refresh_all()
+                            ui.notify("Resumed run from last incomplete task!", type="positive")
+                        except Exception as exc:
+                            ui.notify(f"Could not resume run: {exc}", type="negative")
+
+                    resume_run_btn = ui.button(
+                        "Resume Run",
+                        icon="replay",
+                        on_click=resume_saved_run,
+                    ).props("color=positive unelevated dense").classes("w-full font-semibold")
+                    resume_run_btn.set_visibility(False)
+
                     with ui.row().classes("w-full gap-1.5"):
                         def toggle_pause() -> None:
                             if _engine.state.status == RunStatus.RUNNING:
@@ -327,6 +342,11 @@ async def studio_page() -> None:
         pause_btn.text = "Resume" if st == RunStatus.PAUSED else "Pause"
         pause_btn.props(f"icon={'play_arrow' if st == RunStatus.PAUSED else 'pause'}")
         live_controls_row.set_visibility(running_or_paused)
+
+        can_res = _engine.can_resume_run
+        resume_run_btn.set_visibility(can_res)
+        if can_res:
+            resume_run_btn.text = _engine.resume_target_label()
 
         if st == RunStatus.ERROR and _engine.state.error_message:
             error_banner.text = f"Error: {_engine.state.error_message}"
