@@ -217,6 +217,7 @@ class OrchestratorEngine:
             self._resume_event.clear()
             self.state.status = RunStatus.PAUSED
             self.state.telemetry.phase = "paused"
+            save_run(self.state)
             asyncio.create_task(self._emit("state"))
 
     def resume(self) -> None:
@@ -357,10 +358,19 @@ class OrchestratorEngine:
         trimmed = [dict(m) for m in messages]
         for idx in range(2, max(2, len(trimmed) - 4)):
             m = trimmed[idx]
-            if m.get("role") == "tool" and len(str(m.get("content") or "")) > 800:
-                m["content"] = json.dumps(
-                    {"status": "compacted", "note": "Earlier tool output compacted to fit context; call read_file again if needed."}
-                )
+            raw_content = str(m.get("content") or "")
+            if m.get("role") == "tool" and len(raw_content) > 800:
+                stub: dict[str, Any] = {
+                    "status": "compacted",
+                    "note": "Earlier tool output compacted to fit context; call read_file again if needed.",
+                }
+                try:
+                    parsed = json.loads(raw_content)
+                    if isinstance(parsed, dict) and parsed.get("path"):
+                        stub["path"] = parsed["path"]
+                except Exception:
+                    pass
+                m["content"] = json.dumps(stub)
 
         if self._estimate_messages_tokens(trimmed) <= budget:
             return trimmed
@@ -380,6 +390,7 @@ class OrchestratorEngine:
         default_system: str,
         user_prompt: str,
         stream_title: str,
+        expected_target_files: Optional[list[str]] = None,
     ) -> RoleTurnResult:
         """Run an agent turn with native Ollama tool calling and automatic 3-strike model fallback."""
         await self._check_gates()
@@ -431,6 +442,7 @@ class OrchestratorEngine:
 
         consecutive_failures = 0
         max_total_turns = 40
+        thinking_turn_idx = 0
 
         for _turn in range(max_total_turns):
             await self._check_gates()
@@ -447,6 +459,8 @@ class OrchestratorEngine:
                         f"[VRAM] Unloaded {', '.join(unloaded)} before loading {current_model}"
                     )
 
+            turn_started_thinking = False
+
             async def on_token(
                 delta_content: str,
                 delta_thinking: str,
@@ -454,9 +468,18 @@ class OrchestratorEngine:
                 token_count: int,
                 phase: str,
             ) -> None:
+                nonlocal thinking_turn_idx, turn_started_thinking
                 if delta_content:
                     self.state.live_stream_text += delta_content
                 if delta_thinking:
+                    if not turn_started_thinking:
+                        turn_started_thinking = True
+                        thinking_turn_idx += 1
+                        if self.state.live_thinking_text.strip():
+                            self.state.live_thinking_text = (
+                                self.state.live_thinking_text.rstrip()
+                                + f"\n\n─── Turn {thinking_turn_idx} ───\n"
+                            )
                     self.state.live_thinking_text += delta_thinking
 
                 now = time.perf_counter()
@@ -494,6 +517,7 @@ class OrchestratorEngine:
                     f"\n[Loop Detected · Strike {consecutive_failures}/{max_failures}] {rle} Breaking loop and retrying..."
                 )
                 self.state.live_thinking_text = ""
+                thinking_turn_idx = 0
                 messages.append(
                     {
                         "role": "user",
@@ -540,7 +564,12 @@ class OrchestratorEngine:
                 if step_metrics.content:
                     all_content_parts.append(step_metrics.content)
                 if step_metrics.thinking:
-                    all_thinking_parts.append(step_metrics.thinking)
+                    cleaned_think = step_metrics.thinking.strip()
+                    if cleaned_think:
+                        if thinking_turn_idx > 1:
+                            all_thinking_parts.append(f"─── Turn {thinking_turn_idx} ───\n{cleaned_think}")
+                        else:
+                            all_thinking_parts.append(cleaned_think)
 
                 self.state.telemetry.prompt_tokens = step_metrics.prompt_tokens
                 self.state.telemetry.completion_tokens = agg_metrics.completion_tokens
@@ -601,6 +630,7 @@ class OrchestratorEngine:
                             written_artifacts,
                             plan_draft,
                             tool_log,
+                            expected_target_files=expected_target_files,
                         )
                         if is_err:
                             consecutive_failures += 1
@@ -725,6 +755,7 @@ class OrchestratorEngine:
         written_artifacts: dict[str, FileArtifact],
         plan_draft: Optional[DesignPlan],
         tool_log: list[str],
+        expected_target_files: Optional[list[str]] = None,
     ) -> tuple[str, bool, bool]:
         """Execute a tool call. Returns (result_json, is_error, is_completion_tool)."""
         if name == "list_project_files":
@@ -851,6 +882,24 @@ class OrchestratorEngine:
                         True,
                         False,
                     )
+                if expected_target_files and not written_artifacts and self.config.write_files_to_disk and self.workspace.root:
+                    missing = [
+                        p for p in expected_target_files
+                        if p not in written_artifacts and not self.workspace.file_exists(p)
+                    ]
+                    if missing:
+                        return (
+                            json.dumps(
+                                {
+                                    "error": (
+                                        f"Missing target files not yet written via write_file: {missing}. "
+                                        "Write the required files with write_file before calling submit_task_deliverable."
+                                    )
+                                }
+                            ),
+                            True,
+                            False,
+                        )
                 tool_log.append("submit_task_deliverable()")
                 await self._append_stream_note("\n[Tool] submit_task_deliverable() ✓ handed off to QA")
                 return json.dumps({"status": "accepted"}), False, True
@@ -1010,10 +1059,20 @@ class OrchestratorEngine:
                             f"Cycle {cycle} · {task.id}: {task.title} · Engineer (Iter {qa_iter})"
                         )
                         e_res = await self._invoke_role_with_tools(
-                            AgentRole.ENGINEER, ENGINEER_SYSTEM, eng_prompt, e_title
+                            AgentRole.ENGINEER,
+                            ENGINEER_SYSTEM,
+                            eng_prompt,
+                            e_title,
+                            expected_target_files=task.target_files,
                         )
 
-                        artifacts = list(e_res.written_artifacts)
+                        # Merge newly written artifacts with prior files from earlier iterations of this task
+                        merged_files: dict[str, FileArtifact] = {
+                            f.path: f for f in task.current_files
+                        }
+                        for art in e_res.written_artifacts:
+                            merged_files[art.path] = art
+                        artifacts = list(merged_files.values())
 
                         deliverable_md = str(
                             (e_res.completion_args or {}).get("deliverable_markdown")
@@ -1133,6 +1192,7 @@ class OrchestratorEngine:
                             await self._emit("state")
                     else:
                         task.status = TaskStatus.PASSED
+                        save_run(self.state)
                         await self._emit("state")
 
                 # ── 4. FINAL DESIGN REVIEW ─────────────────────────────────

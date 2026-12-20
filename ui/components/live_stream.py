@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 
 from nicegui import ui
 
@@ -128,12 +129,21 @@ class LiveStreamPanel:
         is_running = state.status == RunStatus.RUNNING
         phase = state.telemetry.phase
 
+        fallback_from = state.telemetry.fallback_from_model or ""
+        fallback_badge = (
+            f'<span style="font-size:0.68rem;font-weight:700;padding:1px 7px;border-radius:999px;'
+            f'background:rgba(249,115,22,0.18);color:#fb923c;">Fallback from {html.escape(fallback_from)}</span>'
+            if fallback_from
+            else ""
+        )
+
         self.banner.content = f"""
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;
                     padding:8px 12px;border-radius:10px;background:var(--bg-elevated);border-left:3px solid {color};">
-          <div style="display:flex;align-items:center;gap:8px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span style="font-size:0.74rem;font-weight:700;color:{color};text-transform:uppercase;">{html.escape(role_label)}</span>
             <span style="font-size:0.82rem;font-weight:600;color:var(--text-primary);">{html.escape(title)}</span>
+            {fallback_badge}
           </div>
           <span style="font-size:0.74rem;font-family:'JetBrains Mono',monospace;color:var(--text-muted);">{html.escape(model_name)}</span>
         </div>
@@ -145,6 +155,11 @@ class LiveStreamPanel:
             is_thinking_now = is_running and phase == "thinking"
             think_cursor = '<span class="stream-cursor-think"></span>' if is_thinking_now else ""
             safe_think = html.escape(state.live_thinking_text)
+            safe_think = re.sub(
+                r"(─── Turn \d+ ───)",
+                r'<span style="display:inline-block;color:#f59e0b;font-weight:700;letter-spacing:0.04em;">\1</span>',
+                safe_think,
+            )
             self.thinking_code.content = (
                 f'<pre style="white-space:pre-wrap;word-break:break-word;margin:0;'
                 f"font-family:'JetBrains Mono',monospace;font-size:0.78rem;line-height:1.55;"

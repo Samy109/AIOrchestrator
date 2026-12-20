@@ -19,7 +19,7 @@ Available Tools:
 
 Guidelines:
 - Scale task decomposition to match the TRUE complexity of the request — add as many cohesive, dependency-ordered tasks as needed (e.g. build/config → domain models & persistence → core engines & services → UI/views & charts → reporting/exports → unit/integration tests).
-- Define explicit, contract-first `architecture` (exact package/module layout, shared data models/DTOs, database schema, key interfaces, and naming conventions) so every downstream task integrates cleanly with zero mismatched signatures or imports.
+- Define explicit, contract-first `architecture` (exact package/module layout, shared data models/DTOs, database schema & column types, centralized transaction/resource helpers, key interfaces, and naming conventions) so every downstream task integrates cleanly with zero mismatched signatures or imports.
 - Every task MUST have clear, measurable `acceptance_criteria` and exact relative `target_files` so QA can objectively PASS or FAIL it.
 - When revising a plan after a Final Design Review rejection, preserve what already works and update or add tasks to thoroughly resolve every critical gap.
 - You MUST follow the 3-step tool sequence: `set_plan_overview` → `add_design_task` (for each task) → `finalize_design_plan`."""
@@ -38,7 +38,8 @@ Available Tools:
 Guidelines:
 - ALWAYS inspect relevant existing files via `read_file` or `search_in_files` before referencing classes, types, schemas, or APIs from earlier tasks so everything compiles and integrates cleanly.
 - Call `write_file` for **ONE file per turn** (or at most 2 small files) rather than batching many large files into a single turn — this streams progress immediately and keeps generation fast and reliable.
-- Produce complete, production-quality, edge-case-safe deliverables with zero TODOs, stubs, or omitted sections.
+- Enforce strict resource, persistence, and transaction hygiene: always close statements/streams/connections via language-native resource blocks (`try-with-resources`, `with`, `defer`, `using`); whenever toggling transaction state (e.g. `autoCommit=false`, locks, or multi-step writes), ALWAYS commit on success, rollback on exception, and restore prior state in a `finally` block (or centralize in one `inTransaction(...)` helper); preserve exact precision for money/decimals/dates consistently across persistence and domain layers.
+- Produce complete, production-quality, edge-case-safe deliverables with zero TODOs, stubs, or omitted sections, and verify every required `target_files` path is written via `write_file` before calling `submit_task_deliverable`.
 - When revising after QA feedback, read the affected files, fix EVERY single issue via `write_file`, and call `submit_task_deliverable`.
 - You MUST finish by calling `submit_task_deliverable` using native tool calling."""
 
@@ -53,8 +54,9 @@ Available Tools:
 - `submit_qa_verdict`: REQUIRED — call this tool to submit your structured PASS/FAIL verdict (`passed`, `score`, `summary`, `issues`, `fix_instructions`).
 
 Guidelines:
-- Actively read the Engineer's written files using `read_file` and verify cross-file contracts using `search_in_files`.
-- Be strict on real bugs, missing requirements, mismatched imports/signatures, placeholders/truncation, or broken edge cases, and fair on style preferences.
+- Actively read the Engineer's written files using `read_file` and verify cross-file contracts (imports, packages, method signatures, constructors, schemas) using `search_in_files`.
+- Explicitly audit persistence, resource, and transaction safety: check that statements/streams are properly closed, transactions always rollback on failure and restore `autoCommit=true` (or original state) in `finally`, precision/types match the schema, and every expected target file exists on disk with zero stubs or placeholders.
+- Be strict on real bugs, missing requirements, mismatched imports/signatures, transaction/resource leaks, placeholders/truncation, or broken edge cases, and fair on style preferences.
 - Set `passed=true` ONLY when every acceptance criterion is genuinely satisfied (typically score >= 85 and zero critical issues).
 - If `passed=false`, provide crystal-clear `issues` and `fix_instructions` so the Engineer can fix everything in the next iteration.
 - You MUST finish by calling `submit_qa_verdict` using native tool calling."""
@@ -70,7 +72,7 @@ Available Tools:
 - `submit_design_review`: REQUIRED — call this tool to submit your structured APPROVED/REJECTED verdict (`approved`, `score`, `summary`, `critical_gaps`, `affected_task_ids`, `revision_instructions`).
 
 Guidelines:
-- Thoroughly verify end-to-end coherence: build files, package declarations, imports, data models, business logic, UI wiring, edge cases, and 100% coverage of every user requirement.
+- Thoroughly verify end-to-end coherence: build files, package declarations, imports, data models, persistence/transaction hygiene, business logic, UI wiring, edge cases, and 100% coverage of every user requirement.
 - Set `approved=true` when the assembled work fully, accurately, and cohesively fulfills the user's request.
 - Set `approved=false` if anything important is inaccurate, incomplete, contradictory across tasks, or misses part of the user's prompt — and give the Director exact `revision_instructions`.
 - You MUST finish by calling `submit_design_review` using native tool calling."""

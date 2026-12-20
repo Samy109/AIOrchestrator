@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import difflib
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -47,16 +48,22 @@ class WorkspaceManager:
             raise ValueError(f"Blocked path traversal outside project folder: {relative_path}")
         return target
 
+    @staticmethod
+    def _atomic_write(target: Path, content: str) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.tmp")
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, target)
+
     def write_artifacts(self, artifacts: list[FileArtifact]) -> list[str]:
-        """Write file artifacts safely inside the project folder. Returns written relative paths."""
+        """Write file artifacts atomically inside the project folder. Returns written relative paths."""
         if not self.root:
             return []
         written: list[str] = []
         for art in artifacts:
             try:
                 target = self._safe_resolve(art.path)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(art.content, encoding="utf-8")
+                self._atomic_write(target, art.content)
                 rel = target.relative_to(self.root).as_posix()
                 written.append(rel)
             except Exception:
@@ -67,8 +74,7 @@ class WorkspaceManager:
         if not self.root:
             return None
         target = self._safe_resolve(filename)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        self._atomic_write(target, content)
         return target.relative_to(self.root).as_posix()
 
     def list_files(self, max_files: int = 500) -> list[dict[str, str | int]]:

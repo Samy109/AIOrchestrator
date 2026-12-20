@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -30,12 +31,16 @@ def load_config() -> OrchestratorConfig:
         return OrchestratorConfig()
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write text atomically via a sibling temp file + os.replace to prevent truncated JSON."""
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def save_config(config: OrchestratorConfig) -> None:
     _ensure_dirs()
-    CONFIG_FILE.write_text(
-        config.model_dump_json(indent=2),
-        encoding="utf-8",
-    )
+    _atomic_write_text(CONFIG_FILE, config.model_dump_json(indent=2))
 
 
 def add_recent_folder(config: OrchestratorConfig, folder: str) -> None:
@@ -52,7 +57,7 @@ def save_run(state: RunState) -> None:
         return
     _ensure_dirs()
     path = RUNS_DIR / f"{state.run_id}.json"
-    path.write_text(state.model_dump_json(indent=2), encoding="utf-8")
+    _atomic_write_text(path, state.model_dump_json(indent=2))
 
 
 def load_run(run_id: str) -> Optional[RunState]:
