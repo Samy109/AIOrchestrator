@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -405,17 +406,20 @@ class OrchestratorEngine:
                 total_chars += len(json.dumps(m["tool_calls"]))
         return total_chars // 3
 
-    def _trim_messages_to_budget(self, messages: list[dict[str, Any]], num_ctx: int) -> list[dict[str, Any]]:
-        """Prevent BOTH hard context overflow AND mid-context 'Context Rot' (attention dilution).
-        1. Always supersedes older run_command logs (model only needs the latest build/test output).
-        2. Always supersedes older read_file outputs for the same file path (no conflicting versions).
-        3. Caps working-memory noise at min(72% of num_ctx, 26,000 tokens) while ALWAYS preserving system + user."""
+    def _trim_messages_to_budget(
+        self,
+        messages: list[dict[str, Any]],
+        num_ctx: int,
+        read_counts: Optional[dict[tuple[str, Optional[int], Optional[int]], int]] = None,
+    ) -> list[dict[str, Any]]:
+        """Prevent BOTH hard context overflow AND mid-context 'Context Rot' WITHOUT blindfolding the model:
+        1. Supersedes an older run_command ONLY when the exact same command was re-run (never wipes `javap A` when running `javap B`).
+        2. Supersedes an older read_file ONLY if a newer edit/write modified that file OR the exact same (path, start, end) was re-read.
+        3. Keeps up to min(72% num_ctx, 52,000 tokens) and the last 14 messages intact; clears read_counts for any compacted read so the model is NEVER locked out of a file it can no longer see."""
         trimmed = [dict(m) for m in messages]
 
-        # Pass 0 (Always-on Context Hygiene): deduplicate stale run_command & stale/duplicate read_file outputs
-        # IMPORTANT: Keep distinct line ranges of the same file (e.g. L1-340 and L340-560) simultaneously visible!
-        # Only supersede a read_file if a newer edit/write modified that file, OR the exact same range was re-read.
-        seen_run_cmd = False
+        # Pass 0: Deduplicate identical repeated commands & pre-edit/identical read_file chunks
+        seen_commands: set[str] = set()
         modified_paths: set[str] = set()
         seen_read_ranges: set[tuple[str, Any, Any]] = set()
         for idx in range(len(trimmed) - 1, 1, -1):
@@ -430,7 +434,7 @@ class OrchestratorEngine:
             if not isinstance(parsed, dict):
                 continue
 
-            # If a newer write_file or edit_file modified this path, ALL older read_file chunks of it are stale!
+            # If a newer write_file or edit_file modified this path, older reads of that path are stale
             if parsed.get("status") == "ok" and parsed.get("path") and "content" not in parsed:
                 pkey = str(parsed["path"]).replace("\\", "/").lstrip("/").lower()
                 modified_paths.add(pkey)
@@ -439,18 +443,19 @@ class OrchestratorEngine:
             if len(raw_content) <= 300:
                 continue
 
-            # Keep only the most recent run_command output in full
+            # Deduplicate ONLY identical repeated commands (e.g. re-running `mvn test` supersedes older `mvn test`)
             if "command" in parsed and "exit_code" in parsed:
-                if seen_run_cmd:
+                ckey = re.sub(r"\s+", " ", str(parsed.get("command") or "").strip().lower())
+                if ckey and ckey in seen_commands:
                     m["content"] = json.dumps(
                         {
                             "command": parsed.get("command"),
                             "exit_code": parsed.get("exit_code"),
-                            "note": "Superseded by a newer run_command result below.",
+                            "note": "Superseded by a newer run of this same command below.",
                         }
                     )
-                else:
-                    seen_run_cmd = True
+                elif ckey:
+                    seen_commands.add(ckey)
             # Keep distinct line ranges visible; supersede only if file was edited later or exact same range repeated
             elif "path" in parsed and "content" in parsed:
                 pkey = str(parsed["path"]).replace("\\", "/").lstrip("/").lower()
@@ -468,24 +473,29 @@ class OrchestratorEngine:
                 else:
                     seen_read_ranges.add(rkey)
 
-        # Effective sharp-reasoning working budget (prevents 35K+ token context rot even when num_ctx=128K)
-        budget = max(2048, min(int(num_ctx * 0.72), 26_000))
+        # Working-memory cap: roomy enough (52K) to hold 10+ full files simultaneously, while stopping 100K rot
+        budget = max(2048, min(int(num_ctx * 0.72), 52_000))
         if self._estimate_messages_tokens(trimmed) <= budget:
             return trimmed
 
-        # Pass 1: Compact older large tool outputs (older than the last 6 messages)
-        for idx in range(2, max(2, len(trimmed) - 6)):
+        # Pass 1: Compact older large tool outputs (preserve the last 14 messages untouched!)
+        for idx in range(2, max(2, len(trimmed) - 14)):
             m = trimmed[idx]
             raw_content = str(m.get("content") or "")
-            if m.get("role") == "tool" and len(raw_content) > 800:
+            if m.get("role") == "tool" and len(raw_content) > 1200:
                 stub: dict[str, Any] = {
-                    "status": "already_read",
-                    "note": "Earlier read_file output omitted for context hygiene (file unchanged). Do NOT re-read it; use your findings and proceed.",
+                    "status": "compacted",
+                    "note": "Earlier tool output compacted for context budget.",
                 }
                 try:
                     parsed = json.loads(raw_content)
                     if isinstance(parsed, dict) and parsed.get("path"):
                         stub["path"] = parsed["path"]
+                        # Unlock read_counts so the model is NEVER blocked from re-reading a compacted file!
+                        if read_counts is not None:
+                            pkey = str(parsed["path"]).replace("\\", "/").lstrip("/").lower()
+                            rkey = (pkey, parsed.get("start_line"), parsed.get("end_line"))
+                            read_counts.pop(rkey, None)
                 except Exception:
                     pass
                 m["content"] = json.dumps(stub)
@@ -493,11 +503,19 @@ class OrchestratorEngine:
         if self._estimate_messages_tokens(trimmed) <= budget:
             return trimmed
 
-        # Pass 2: Drop oldest middle turns (after system[0] and user[1]) while keeping the latest 6 messages
-        while len(trimmed) > 8 and self._estimate_messages_tokens(trimmed) > budget:
-            trimmed.pop(2)
-            while len(trimmed) > 8 and trimmed[2].get("role") == "tool":
-                trimmed.pop(2)
+        # Pass 2: Drop oldest middle turns (after system[0] and user[1]) while keeping the latest 12 messages
+        while len(trimmed) > 14 and self._estimate_messages_tokens(trimmed) > budget:
+            popped = trimmed.pop(2)
+            while len(trimmed) > 14 and trimmed[2].get("role") == "tool":
+                popped_tool = trimmed.pop(2)
+                if read_counts is not None:
+                    try:
+                        p = json.loads(str(popped_tool.get("content") or ""))
+                        if isinstance(p, dict) and p.get("path"):
+                            pk = str(p["path"]).replace("\\", "/").lstrip("/").lower()
+                            read_counts.pop((pk, p.get("start_line"), p.get("end_line")), None)
+                    except Exception:
+                        pass
 
         return trimmed
 
@@ -566,13 +584,14 @@ class OrchestratorEngine:
 
         consecutive_failures = 0
         if role == AgentRole.ENGINEER:
-            max_total_turns = 120
+            max_total_turns = 80
         elif role == AgentRole.DIRECTOR:
             max_total_turns = 60
         else:
             max_total_turns = 40
         thinking_turn_idx = 0
         turns_since_refresh = 0
+        turns_since_write = 0
         last_cmd_state: dict[str, Any] = {}
         just_ran_failed_cmd = False
         last_cmd_error_sig = ""
@@ -633,6 +652,52 @@ class OrchestratorEngine:
 
             turns_left = max_total_turns - turn_idx
             active_tools = tools
+
+            # Engineer Analysis-Paralysis Watchdog: never let Engineer spin 15+ turns reading without writing code!
+            if role == AgentRole.ENGINEER and turns_left > 2:
+                missing_targets = [
+                    p
+                    for p in (expected_target_files or [])
+                    if p not in written_artifacts and not self.workspace.file_exists(p)
+                ]
+                if turns_since_write == 10 and (missing_targets or not written_artifacts):
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"[ACTION REQUIRED] You have spent 10 turns reading/inspecting without writing any code. "
+                                f"Pending target files: {missing_targets or expected_target_files}. "
+                                "STOP inspecting and call `write_file` for your next target file RIGHT NOW."
+                            ),
+                        }
+                    )
+                    await self._append_stream_note(
+                        "\n[Progress Guard] 10 read-only turns — nudging Engineer to start writing files"
+                    )
+                elif turns_since_write >= 15 and (missing_targets or not written_artifacts):
+                    # Temporarily lock tools to write/edit/submit for 1 turn to break read-only paralysis!
+                    write_only = [
+                        t
+                        for t in tools
+                        if t["function"]["name"] in ("write_file", "edit_file", required_tool)
+                    ]
+                    if write_only:
+                        active_tools = write_only
+                    turns_since_write = 6  # allow normal reads again next turn after writing
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"[PROGRESS LOCK] You have spent 15+ turns inspecting without writing code. "
+                                f"Read/search/command tools are paused for THIS turn. "
+                                f"You MUST call `write_file` (or `edit_file`) RIGHT NOW for: {missing_targets or expected_target_files}."
+                            ),
+                        }
+                    )
+                    await self._append_stream_note(
+                        "\n[Progress Guard] Breaking read-only paralysis — requiring write_file/edit_file this turn"
+                    )
+            turns_since_write += 1
             if turns_left in (5, 2):
                 messages.append(
                     {
@@ -709,7 +774,7 @@ class OrchestratorEngine:
                 await self._emit("token", {"phase": phase})
 
             try:
-                safe_messages = self._trim_messages_to_budget(messages, rc.num_ctx)
+                safe_messages = self._trim_messages_to_budget(messages, rc.num_ctx, read_counts=read_counts)
                 # Slightly raise temperature on retry strikes to break deterministic loops
                 effective_temp = min(0.85, rc.temperature + (consecutive_failures * 0.12))
                 step_metrics = await self.ollama.stream_chat(
@@ -857,6 +922,8 @@ class OrchestratorEngine:
                             any_valid_call = True
                             consecutive_failures = 0
                             self.state.telemetry.tool_strikes = 0
+                            if tc.name in ("write_file", "edit_file"):
+                                turns_since_write = 0
 
                         # Track latest run_command result for Fresh-Context Checkpoints & Blind-Spot Detection
                         if tc.name == "run_command" and not is_err:
@@ -976,6 +1043,8 @@ class OrchestratorEngine:
                     await self._emit("state")
 
                     # Reset conversation cleanly for the fallback model (preserving written files context)
+                    read_counts.clear()
+                    turns_since_write = 0
                     already_written = (
                         f"\n\nFiles already written during this step: {', '.join(written_artifacts.keys())}"
                         if written_artifacts

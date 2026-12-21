@@ -418,18 +418,15 @@ class WorkspaceManager:
             return "(empty project folder)"
         return "\n".join(f"- {f['path']} ({f['size']} bytes)" for f in files)
 
-    def build_api_index(self, max_files: int = 120, max_chars: int = 10_000) -> str:
-        """Build a compact cheat-sheet of public types, constructors, and method signatures
-        across existing source files so agents never guess signatures or waste turns reading 10 files."""
+    def build_api_index(self, max_files: int = 120, max_chars: int = 14_000) -> str:
+        """Build a compact, multi-line-aware cheat-sheet of public types, enum constants,
+        constructors, and method signatures across existing source files so agents have exact
+        parameter lists on Turn 1 without burning turns reading models."""
         files = self.list_files(max_files=max_files)
         if not files:
             return "(no source files yet)"
 
         code_exts = {"java", "py", "ts", "tsx", "js", "jsx", "cs", "go", "rs", "kt"}
-        java_like_re = re.compile(
-            r"^\s*(?:public\s+|protected\s+)?(?:static\s+|final\s+|abstract\s+|default\s+|synchronized\s+)*"
-            r"(?:class|interface|enum|record|[\w<>?,\[\]\s]+?\s+\w+\s*\([^;]*\))\s*(?:extends|implements|throws|\{|$)"
-        )
         py_re = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+\w+[^:]*:")
         ts_re = re.compile(r"^\s*(?:export\s+)?(?:async\s+)?(?:class|interface|type|enum|function)\s+\w+[^\n{]*")
 
@@ -448,32 +445,69 @@ class WorkspaceManager:
 
             sigs: list[str] = []
             pkg_line = ""
-            for raw_ln in text.splitlines():
+            lines = text.splitlines()
+            i = 0
+            in_enum = False
+            enum_constants_captured = False
+
+            while i < len(lines):
+                raw_ln = lines[i]
                 ln = raw_ln.strip()
+                i += 1
                 if not ln or ln.startswith(("//", "*", "/*", "#", "@", "return ", "if ", "for ", "while ", "switch ", "new ")):
                     continue
                 if ext == "java" and ln.startswith("package "):
                     pkg_line = ln
                     continue
+
                 if ext in {"java", "cs", "kt"}:
+                    # Capture enum constants block right after `public enum Foo {`
+                    if in_enum and not enum_constants_captured:
+                        buf = [ln]
+                        while ";" not in buf[-1] and "}" not in buf[-1] and i < len(lines) and len(buf) < 8:
+                            nxt = lines[i].strip()
+                            i += 1
+                            if nxt and not nxt.startswith(("//", "/*", "*")):
+                                buf.append(nxt)
+                        const_line = re.sub(r"\s+", " ", " ".join(buf)).split(";")[0].rstrip("}").strip()
+                        if const_line:
+                            sigs.append(f"  // constants: {const_line[:240]}")
+                        enum_constants_captured = True
+                        continue
+
                     if (
                         ln.startswith(("public ", "interface ", "enum ", "record "))
                         and not ln.endswith(";")
                         and "=" not in ln.split("(")[0]
                     ):
-                        clean = ln.rstrip("{").strip()
-                        if len(clean) <= 160:
-                            sigs.append(f"  {clean}")
+                        # Join multi-line signatures (e.g. constructors with many params) until `)` or `{`
+                        buf = [ln]
+                        while (
+                            "(" in " ".join(buf)
+                            and " ".join(buf).count("(") > " ".join(buf).count(")")
+                            and i < len(lines)
+                            and len(buf) < 16
+                        ):
+                            nxt = lines[i].strip()
+                            i += 1
+                            if nxt and not nxt.startswith(("//", "/*", "*")):
+                                buf.append(nxt)
+                        joined = re.sub(r"\s+", " ", " ".join(buf)).rstrip("{").strip()
+                        if " enum " in f" {joined} ":
+                            in_enum = True
+                            enum_constants_captured = False
+                        if len(joined) <= 360:
+                            sigs.append(f"  {joined}")
                 elif ext == "py" and py_re.match(raw_ln):
-                    sigs.append(f"  {ln[:160]}")
+                    sigs.append(f"  {ln[:220]}")
                 elif ext in {"ts", "tsx", "js", "jsx"} and ts_re.match(raw_ln):
-                    sigs.append(f"  {ln.rstrip('{').strip()[:160]}")
+                    sigs.append(f"  {ln.rstrip('{').strip()[:220]}")
                 elif ext in {"go", "rs"} and ln.startswith(("func ", "type ", "pub fn ", "pub struct ", "pub enum ", "pub trait ")):
-                    sigs.append(f"  {ln.rstrip('{').strip()[:160]}")
+                    sigs.append(f"  {ln.rstrip('{').strip()[:220]}")
 
             if sigs:
                 header = f"### {rel}" + (f" ({pkg_line})" if pkg_line else "")
-                block = header + "\n" + "\n".join(sigs[:28])
+                block = header + "\n" + "\n".join(sigs[:35])
                 if total_len + len(block) > max_chars:
                     sections.append("... [API index capped; use search_in_files or read_file for more]")
                     break
