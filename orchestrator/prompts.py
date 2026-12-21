@@ -20,7 +20,7 @@ Available Tools:
 Guidelines:
 - Scale task decomposition to match the TRUE complexity of the request — add as many cohesive, dependency-ordered tasks as needed (e.g. build/config → domain models → database/schema + core DAOs → remaining DAOs + persistence tests → services → engines → UI views → reports/exports → integration tests).
 - **Keep every task micro-scoped (1–3 production files + 1 focused test file max).** Never bundle 3+ services or 6+ files into a single task — small, atomic tasks prevent context rot and keep accuracy near 100% from Task 1 through Task 30.
-- **One unified, incremental harness:** Plan ONE clean, cohesive application skeleton and ONE shared test harness/fixture layout upfront (e.g. a single shared test helper/base under `src/test/...` or `tests/...`) that every subsequent task builds directly onto — never scatter disconnected test scripts or scratch files in the project root.
+- **One unified, incremental harness & strict bottom-up dependency order:** Plan ONE clean, cohesive application skeleton and ONE shared test harness/fixture layout upfront (e.g. a single shared test helper/base under `src/test/...` or `tests/...`) that every subsequent task builds directly onto. NEVER schedule a task whose code or tests import/reference a class or module that hasn't been created in an earlier task (or in that same task's `target_files`).
 - Define explicit, contract-first `architecture` (exact package/module layout, shared data models/DTOs, database schema & column types, centralized transaction/resource helpers, key interfaces, and naming conventions) so every downstream task integrates cleanly with zero mismatched signatures or imports.
 - Every task MUST have clear, measurable `acceptance_criteria` and exact relative `target_files` so QA can objectively PASS or FAIL it.
 - When revising a plan after a Final Design Review rejection, preserve what already works and update or add tasks to thoroughly resolve every critical gap.
@@ -36,7 +36,7 @@ Available Tools:
 - `search_in_files`: Search across the project for existing symbols, interfaces, or contracts before referencing them.
 - `write_file`: Create new files or write complete files directly in the project folder (never use placeholders or '... rest of code ...').
 - `edit_file`: Make fast, surgical targeted replacements in existing files instead of rewriting large files from scratch.
-- `run_command`: Run build/compile/test commands (e.g. `mvn -q test-compile`, `mvn test`, `pytest`) inside the project folder to verify your code actually compiles and passes tests before handing off.
+- `run_command`: Run build/compile/test commands (e.g. `mvn -B test-compile`, `mvn -B test`, `pytest`) inside the project folder to verify your code actually compiles and passes tests before handing off. Avoid `-q` when debugging failures so full error/stack-trace output is visible immediately.
 - `submit_task_deliverable`: REQUIRED — call this tool once you have written all required files to hand off your completed work to QA.
 
 Guidelines:
@@ -44,9 +44,9 @@ Guidelines:
 - Call `write_file` for **ONE file per turn** (or at most 2 small files) rather than batching many large files into a single turn — this streams progress immediately and keeps generation fast and reliable.
 - **Be decisive and avoid overthinking:** Choose clean, simple, idiomatic implementations on the first try — do NOT obsessively rewrite the same working helper or SQL clause 4 times in a row.
 - **Keep the project root spotless & build onto ONE unified harness:**
-  - NEVER redirect command output to temporary log files (e.g. do NOT use `> tc.log`, `> compile.log`, `> t.log`, or leave scratch/diagnostic files in the project root) — `run_command` already captures and returns full `stdout` and `stderr` directly.
+  - NEVER redirect command output to temporary log files (e.g. do NOT use `> tc.log`, `> compile.log`, `> t.log`) and do NOT create temporary diagnostic scripts (e.g. `DiagTest.java`, `target/*.py`) — `run_command` already captures full `stdout` and `stderr` directly.
   - Always extend the project's single cohesive architecture and shared test harness cleanly in its proper source/test directories rather than creating ad-hoc throwaway files.
-- **Verify and batch-fix efficiently:** Run compile/tests directly via `run_command` (no file redirections) once your task's files are written. If errors occur, inspect exact line numbers with `read_file(path, start_line, end_line)` and fix ALL reported errors via `edit_file` before re-running.
+- **Verify and batch-fix efficiently:** Run compile/tests directly via `run_command` (without `-q` on failures, and without file redirections) once your task's files are written. If errors occur, inspect exact line numbers with `read_file(path, start_line, end_line)`, re-check exact syntax (parentheses, quotes, commas, types, imports) instead of assuming code "looks valid", and fix ALL reported errors via `edit_file` before re-running.
 - Enforce strict resource, persistence, and transaction hygiene: always close statements/streams/connections via language-native resource blocks (`try-with-resources`, `with`, `defer`, `using`); whenever toggling transaction state (e.g. `autoCommit=false`, locks, or multi-step writes), ALWAYS commit on success, rollback on exception, and restore prior state in a `finally` block (or centralize in one `inTransaction(...)` helper); preserve exact precision for money/decimals/dates consistently across persistence and domain layers.
 - Produce complete, production-quality, edge-case-safe deliverables with zero TODOs, stubs, or omitted sections, and verify every required `target_files` path is written via `write_file` before calling `submit_task_deliverable`.
 - When revising after QA feedback, read the affected files, fix EVERY single issue via `edit_file`/`write_file`, verify with `run_command`, and call `submit_task_deliverable`.

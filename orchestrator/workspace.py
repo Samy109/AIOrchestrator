@@ -486,7 +486,7 @@ class WorkspaceManager:
         self,
         command: str,
         timeout_sec: int = 120,
-        max_output_chars: int = 10_000,
+        max_output_chars: int = 14_000,
         cancel_event: Optional[asyncio.Event] = None,
     ) -> dict[str, Any]:
         """Run a build/test command strictly inside the project folder with timeout, cancel, and output cap."""
@@ -588,9 +588,10 @@ class WorkspaceManager:
         def _clip(text: str, limit: int) -> str:
             if len(text) <= limit:
                 return text
-            head = limit // 3
+            # Bias 75% to the tail where compiler errors and JUnit/pytest failure summaries live
+            head = limit // 4
             tail = limit - head
-            return text[:head] + "\n... [output truncated] ...\n" + text[-tail:]
+            return text[:head] + "\n... [earlier output truncated] ...\n" + text[-tail:]
 
         return {
             "command": cmd,

@@ -575,9 +575,22 @@ class OrchestratorEngine:
         turns_since_refresh = 0
         last_cmd_state: dict[str, Any] = {}
         just_ran_failed_cmd = False
+        last_cmd_error_sig = ""
+        same_error_streak = 0
 
         for turn_idx in range(max_total_turns):
             await self._check_gates()
+
+            # Deliver any user live guidance IMMEDIATELY on the very next turn (not next task!)
+            live_guidance = self._consume_guidance()
+            if live_guidance:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": f"## LIVE USER GUIDANCE (Act on this immediately)\n{live_guidance}",
+                    }
+                )
+                await self._append_stream_note(f"\n[User Guidance] {live_guidance}")
 
             # Automatic Fresh-Context Checkpoint Reset for long Engineer debugging loops:
             # ONLY triggers right after a failed run_command (never mid-read_file or mid-edit!)
@@ -801,6 +814,7 @@ class OrchestratorEngine:
                     )
 
                     any_valid_call = False
+                    blind_spot_nudge: Optional[str] = None
                     for tc in step_metrics.tool_calls:
                         self.state.telemetry.phase = "calling_tool"
                         self.state.telemetry.active_tool = tc.name or "unknown"
@@ -844,16 +858,51 @@ class OrchestratorEngine:
                             consecutive_failures = 0
                             self.state.telemetry.tool_strikes = 0
 
-                        # Track latest run_command result for Fresh-Context Checkpoints
+                        # Track latest run_command result for Fresh-Context Checkpoints & Blind-Spot Detection
                         if tc.name == "run_command" and not is_err:
                             try:
                                 parsed_cmd = json.loads(tool_result)
                                 if isinstance(parsed_cmd, dict) and "exit_code" in parsed_cmd:
                                     last_cmd_state.clear()
                                     last_cmd_state.update(parsed_cmd)
-                                    out_blob = str(parsed_cmd.get("stdout") or "") + str(parsed_cmd.get("stderr") or "")
-                                    if parsed_cmd.get("exit_code") != 0 or "[ERROR]" in out_blob or "BUILD FAILURE" in out_blob:
+                                    out_blob = str(parsed_cmd.get("stdout") or "") + "\n" + str(parsed_cmd.get("stderr") or "")
+                                    failed = (
+                                        parsed_cmd.get("exit_code") != 0
+                                        or "[ERROR]" in out_blob
+                                        or "BUILD FAILURE" in out_blob
+                                    )
+                                    if failed:
                                         just_ran_failed_cmd = True
+                                        # Extract normalized signature of the core error to catch repeated blind spots
+                                        err_sig = ""
+                                        for ln in out_blob.splitlines():
+                                            s = ln.strip()
+                                            if any(k in s for k in ("syntax error", "Exception", "Error:", "[ERROR]", "FAILURE")):
+                                                if not any(n in s for n in ("[Help ", "For more information", "Re-run Maven")):
+                                                    err_sig = s[:120]
+                                                    break
+                                        if err_sig and err_sig == last_cmd_error_sig:
+                                            same_error_streak += 1
+                                        else:
+                                            last_cmd_error_sig = err_sig
+                                            same_error_streak = 1
+
+                                        if same_error_streak >= 3:
+                                            same_error_streak = 0
+                                            blind_spot_nudge = (
+                                                f"[BLIND-SPOT CHECK] You have hit the same error 3 times in a row:\n"
+                                                f"`{err_sig}`\n"
+                                                "STOP assuming your code or SQL 'looks valid' and stop writing throwaway diagnostic scripts. "
+                                                "Re-read the exact failing statement character-by-character against strict language/SQL grammar "
+                                                "(missing parentheses like `IN (...)`, mismatched quotes/commas, wrong types, or missing imports) "
+                                                "and fix the root cause directly."
+                                            )
+                                            await self._append_stream_note(
+                                                f"\n[Blind-Spot Check] Same error repeated 3x — nudging model to re-audit exact syntax"
+                                            )
+                                    else:
+                                        last_cmd_error_sig = ""
+                                        same_error_streak = 0
                             except Exception:
                                 pass
 
@@ -862,6 +911,9 @@ class OrchestratorEngine:
                         if is_complete and not is_err:
                             completion_args = tc.arguments
                             break
+
+                    if blind_spot_nudge and completion_args is None:
+                        messages.append({"role": "user", "content": blind_spot_nudge})
 
                     if completion_args is not None:
                         break
