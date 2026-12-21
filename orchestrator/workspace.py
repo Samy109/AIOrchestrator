@@ -381,6 +381,37 @@ class WorkspaceManager:
                         return matches
         return matches
 
+    def cleanup_scratch_logs(self) -> list[str]:
+        """Remove stray root-level temporary redirect logs (e.g. tc.log, compile.log, t.log)
+        so the project folder stays clean and spotless."""
+        if not self.root or not self.root.exists():
+            return []
+        scratch_names = {
+            "tc.log",
+            "t.log",
+            "compile.log",
+            "test.log",
+            "tests.log",
+            "build.log",
+            "mvn.log",
+            "out.log",
+            "err.log",
+            "stderr.log",
+            "stdout.log",
+            "tmp.log",
+            "temp.log",
+            "output.log",
+        }
+        removed: list[str] = []
+        for child in self.root.iterdir():
+            if child.is_file() and child.name.lower() in scratch_names:
+                try:
+                    child.unlink()
+                    removed.append(child.name)
+                except OSError:
+                    continue
+        return removed
+
     def tree_summary(self, max_files: int = 200) -> str:
         files = self.list_files(max_files=max_files)
         if not files:

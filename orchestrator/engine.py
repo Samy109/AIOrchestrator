@@ -1119,6 +1119,7 @@ class OrchestratorEngine:
                 await self._append_stream_note(
                     f"[Tool] run_command('{cmd}') {status_icon} ({res['elapsed_sec']}s){summary_line}"
                 )
+                self.workspace.cleanup_scratch_logs()
                 await self._emit("files_updated", {"paths": []})
                 return json.dumps(res), False, False
             except Exception as exc:
