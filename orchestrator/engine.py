@@ -412,9 +412,12 @@ class OrchestratorEngine:
         3. Caps working-memory noise at min(72% of num_ctx, 26,000 tokens) while ALWAYS preserving system + user."""
         trimmed = [dict(m) for m in messages]
 
-        # Pass 0 (Always-on Context Hygiene): deduplicate stale run_command & stale read_file outputs
+        # Pass 0 (Always-on Context Hygiene): deduplicate stale run_command & stale/duplicate read_file outputs
+        # IMPORTANT: Keep distinct line ranges of the same file (e.g. L1-340 and L340-560) simultaneously visible!
+        # Only supersede a read_file if a newer edit/write modified that file, OR the exact same range was re-read.
         seen_run_cmd = False
-        seen_file_paths: set[str] = set()
+        modified_paths: set[str] = set()
+        seen_read_ranges: set[tuple[str, Any, Any]] = set()
         for idx in range(len(trimmed) - 1, 1, -1):
             m = trimmed[idx]
             if m.get("role") != "tool":
@@ -427,10 +430,10 @@ class OrchestratorEngine:
             if not isinstance(parsed, dict):
                 continue
 
-            # If a newer write_file or edit_file modified this path, any older read_file of it is stale!
+            # If a newer write_file or edit_file modified this path, ALL older read_file chunks of it are stale!
             if parsed.get("status") == "ok" and parsed.get("path") and "content" not in parsed:
                 pkey = str(parsed["path"]).replace("\\", "/").lstrip("/").lower()
-                seen_file_paths.add(pkey)
+                modified_paths.add(pkey)
                 continue
 
             if len(raw_content) <= 300:
@@ -448,19 +451,22 @@ class OrchestratorEngine:
                     )
                 else:
                     seen_run_cmd = True
-            # Keep only the most recent read_file output per file path (and drop reads older than an edit/write)
+            # Keep distinct line ranges visible; supersede only if file was edited later or exact same range repeated
             elif "path" in parsed and "content" in parsed:
                 pkey = str(parsed["path"]).replace("\\", "/").lstrip("/").lower()
-                if pkey in seen_file_paths:
+                rkey = (pkey, parsed.get("start_line"), parsed.get("end_line"))
+                if pkey in modified_paths or rkey in seen_read_ranges:
                     m["content"] = json.dumps(
                         {
                             "path": parsed["path"],
+                            "start_line": parsed.get("start_line"),
+                            "end_line": parsed.get("end_line"),
                             "status": "superseded",
-                            "note": "Superseded by a newer read/edit/write of this file below.",
+                            "note": "Superseded by a newer edit/write or identical read of these lines below.",
                         }
                     )
                 else:
-                    seen_file_paths.add(pkey)
+                    seen_read_ranges.add(rkey)
 
         # Effective sharp-reasoning working budget (prevents 35K+ token context rot even when num_ctx=128K)
         budget = max(2048, min(int(num_ctx * 0.72), 26_000))
@@ -525,7 +531,7 @@ class OrchestratorEngine:
         tried_models: set[str] = {current_model}
 
         written_artifacts: dict[str, FileArtifact] = {}
-        read_counts: dict[str, int] = {}
+        read_counts: dict[tuple[str, Optional[int], Optional[int]], int] = {}
         plan_draft: Optional[DesignPlan] = (
             DesignPlan(cycle=self.state.macro_cycle) if role == AgentRole.DIRECTOR else None
         )
@@ -568,28 +574,30 @@ class OrchestratorEngine:
         thinking_turn_idx = 0
         turns_since_refresh = 0
         last_cmd_state: dict[str, Any] = {}
+        just_ran_failed_cmd = False
 
         for turn_idx in range(max_total_turns):
             await self._check_gates()
 
             # Automatic Fresh-Context Checkpoint Reset for long Engineer debugging loops:
-            # Clears stale edit/error history before Context Rot degrades model intelligence!
+            # ONLY triggers right after a failed run_command (never mid-read_file or mid-edit!)
             if (
                 role == AgentRole.ENGINEER
+                and just_ran_failed_cmd
                 and turns_since_refresh >= 14
-                and self._estimate_messages_tokens(messages) > 18_000
-                and (max_total_turns - turn_idx) > 3
+                and self._estimate_messages_tokens(messages) > 20_000
+                and (max_total_turns - turn_idx) > 4
             ):
                 turns_since_refresh = 0
+                just_ran_failed_cmd = False
                 read_counts.clear()
                 written_list = ", ".join(sorted(written_artifacts.keys())) or "(none yet)"
-                cmd_note = ""
-                if last_cmd_state:
-                    cmd_note = (
-                        f"\n\n### Latest Command Result (`{last_cmd_state.get('command', '')}` — exit {last_cmd_state.get('exit_code')})\n"
-                        f"STDOUT:\n{(last_cmd_state.get('stdout') or '')[-3000:]}\n"
-                        f"STDERR:\n{(last_cmd_state.get('stderr') or '')[-1500:]}"
-                    )
+                cmd_note = (
+                    f"\n\n### Latest Command Failure (`{last_cmd_state.get('command', '')}` — exit {last_cmd_state.get('exit_code')})\n"
+                    f"STDOUT:\n{(last_cmd_state.get('stdout') or '')[-3500:]}\n"
+                    f"STDERR:\n{(last_cmd_state.get('stderr') or '')[-1500:]}"
+                )
+                last_cmd_state.clear()
                 checkpoint_prompt = (
                     f"{user_prompt}\n\n"
                     f"## Fresh-Context Checkpoint (Turn {turn_idx + 1})\n"
@@ -597,16 +605,18 @@ class OrchestratorEngine:
                     f"**Files already written/updated on disk in this task:** {written_list}"
                     f"{cmd_note}\n\n"
                     f"Inspect ONLY the specific failing file/lines via `read_file(path, start_line, end_line)`, "
-                    f"fix the remaining issues cleanly via `edit_file`, verify with `run_command`, and call `{required_tool}`."
+                    f"fix the remaining issues cleanly via `edit_file` (or rewrite a corrupted file cleanly via `write_file`), "
+                    f"verify with `run_command`, and call `{required_tool}`."
                 )
                 messages = [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": checkpoint_prompt},
                 ]
                 await self._append_stream_note(
-                    f"\n[Context Hygiene] Refreshed working context at Turn {turn_idx + 1} (preventing context rot)"
+                    f"\n[Context Hygiene] Refreshed working context at Turn {turn_idx + 1} after build/test failure"
                 )
             turns_since_refresh += 1
+            just_ran_failed_cmd = False
 
             turns_left = max_total_turns - turn_idx
             active_tools = tools
@@ -621,7 +631,7 @@ class OrchestratorEngine:
                     }
                 )
             elif turns_left == 1:
-                # Lock available tools to the completion tool so the agent hands off cleanly instead of crashing
+                # Lock BOTH advertised tools AND allowed tool execution strictly to required_tool
                 completion_only = [t for t in tools if t["function"]["name"] == required_tool]
                 if completion_only:
                     active_tools = completion_only
@@ -629,11 +639,12 @@ class OrchestratorEngine:
                     {
                         "role": "user",
                         "content": (
-                            f"[FINAL TURN] You have 1 turn left. You MUST call `{required_tool}` right now "
-                            f"to hand off your current progress cleanly."
+                            f"[FINAL TURN] You have 1 turn left. ALL other tools are now disabled. "
+                            f"You MUST call `{required_tool}` right now to hand off your current progress cleanly."
                         ),
                     }
                 )
+            turn_allowed_names = {t["function"]["name"] for t in active_tools}
 
             self.state.telemetry.active_model = current_model
             self.state.telemetry.active_tool = ""
@@ -795,10 +806,10 @@ class OrchestratorEngine:
                         self.state.telemetry.active_tool = tc.name or "unknown"
                         await self._emit("token", {"phase": "calling_tool"})
 
-                        if tc.parse_error or tc.name not in allowed_tool_names:
+                        if tc.parse_error or tc.name not in turn_allowed_names:
                             consecutive_failures += 1
                             self.state.telemetry.tool_strikes = consecutive_failures
-                            err_detail = tc.parse_error or f"Unknown tool '{tc.name}'. Allowed: {sorted(allowed_tool_names)}"
+                            err_detail = tc.parse_error or f"Tool '{tc.name}' is not allowed on this turn. Allowed: {sorted(turn_allowed_names)}"
                             await self._append_stream_note(
                                 f"\n[Tool Strike {consecutive_failures}/{max_failures}] {current_model}: {err_detail}"
                             )
@@ -820,6 +831,7 @@ class OrchestratorEngine:
                             plan_draft,
                             tool_log,
                             expected_target_files=expected_target_files,
+                            is_final_turn=(turns_left <= 1),
                         )
                         if is_err:
                             consecutive_failures += 1
@@ -839,6 +851,9 @@ class OrchestratorEngine:
                                 if isinstance(parsed_cmd, dict) and "exit_code" in parsed_cmd:
                                     last_cmd_state.clear()
                                     last_cmd_state.update(parsed_cmd)
+                                    out_blob = str(parsed_cmd.get("stdout") or "") + str(parsed_cmd.get("stderr") or "")
+                                    if parsed_cmd.get("exit_code") != 0 or "[ERROR]" in out_blob or "BUILD FAILURE" in out_blob:
+                                        just_ran_failed_cmd = True
                             except Exception:
                                 pass
 
@@ -952,10 +967,11 @@ class OrchestratorEngine:
         args: dict[str, Any],
         required_tool: str,
         written_artifacts: dict[str, FileArtifact],
-        read_counts: dict[str, int],
+        read_counts: dict[tuple[str, Optional[int], Optional[int]], int],
         plan_draft: Optional[DesignPlan],
         tool_log: list[str],
         expected_target_files: Optional[list[str]] = None,
+        is_final_turn: bool = False,
     ) -> tuple[str, bool, bool]:
         """Execute a tool call. Returns (result_json, is_error, is_completion_tool)."""
         if name == "list_project_files":
@@ -974,28 +990,40 @@ class OrchestratorEngine:
                 err_msg = f"File not found: '{rel}'.{hint}"
                 await self._append_stream_note(f"\n[Tool] read_file('{rel}') → not found{hint}")
                 return json.dumps({"error": err_msg, "suggestions": suggestions}), False, False
-            norm_key = rel.replace("\\", "/").lstrip("/").lower()
-            read_counts[norm_key] = read_counts.get(norm_key, 0) + 1
-            if read_counts[norm_key] >= 3:
+            s_line = int(args["start_line"]) if args.get("start_line") is not None else None
+            e_line = int(args["end_line"]) if args.get("end_line") is not None else None
+            norm_path = rel.replace("\\", "/").lstrip("/").lower()
+            read_key = (norm_path, s_line, e_line)
+            read_counts[read_key] = read_counts.get(read_key, 0) + 1
+            if read_counts[read_key] >= 3:
                 note = (
-                    f"You have already read '{rel}' {read_counts[norm_key] - 1} times in this turn and it has not changed. "
-                    f"Do NOT re-read it again — use what you already know and call `{required_tool}` now."
+                    f"You have already read this exact range of '{rel}' {read_counts[read_key] - 1} times without changing it. "
+                    f"Do NOT re-read the exact same lines again — proceed with your edits or call `{required_tool}`."
                 )
                 await self._append_stream_note(f"\n[Loop Guard] Blocked redundant re-read of '{rel}'")
                 return json.dumps({"status": "already_read", "note": note}), False, False
             try:
-                s_line = args.get("start_line")
-                e_line = args.get("end_line")
                 content = self.workspace.read_file(
                     rel,
-                    start_line=int(s_line) if s_line is not None else None,
-                    end_line=int(e_line) if e_line is not None else None,
+                    start_line=s_line,
+                    end_line=e_line,
                     numbered=True,
                 )
                 range_note = f" (L{s_line or 1}-{e_line or 'end'})" if (s_line or e_line) else ""
                 tool_log.append(f"read_file({rel}{range_note}) -> {len(content)} chars")
                 await self._append_stream_note(f"\n[Tool] read_file('{rel}'{range_note}) → {len(content):,} chars")
-                return json.dumps({"path": rel, "content": content}), False, False
+                return (
+                    json.dumps(
+                        {
+                            "path": rel,
+                            "start_line": s_line,
+                            "end_line": e_line,
+                            "content": content,
+                        }
+                    ),
+                    False,
+                    False,
+                )
             except Exception as exc:
                 return json.dumps({"error": str(exc)}), True, False
 
@@ -1017,7 +1045,9 @@ class OrchestratorEngine:
             ext = rel.rsplit(".", 1)[-1].lower() if "." in rel else ""
             art = FileArtifact(path=rel, content=content_str, language=ext)
             written_artifacts[rel] = art
-            read_counts.pop(rel.lower(), None)
+            norm_w = rel.lower()
+            for k in [rk for rk in read_counts if rk[0] == norm_w]:
+                read_counts.pop(k, None)
 
             wrote_disk = False
             if self.config.write_files_to_disk and self.workspace.root:
@@ -1043,7 +1073,9 @@ class OrchestratorEngine:
                 )
                 ext = rel.rsplit(".", 1)[-1].lower() if "." in rel else ""
                 written_artifacts[rel] = FileArtifact(path=rel, content=updated_content, language=ext)
-                read_counts.pop(rel.lower(), None)
+                norm_e = rel.lower()
+                for k in [rk for rk in read_counts if rk[0] == norm_e]:
+                    read_counts.pop(k, None)
                 await self._emit("files_updated", {"paths": [rel]})
                 tool_log.append(f"edit_file({rel}, {count} edit)")
                 await self._append_stream_note(
@@ -1075,11 +1107,15 @@ class OrchestratorEngine:
                 tool_log.append(f"run_command({cmd}) -> exit {code}")
                 combined_out = (res.get("stdout") or "") + "\n" + (res.get("stderr") or "")
                 summary_line = ""
-                for ln in reversed(combined_out.splitlines()):
+                skip_noise = ("[Help ", "For more information", "Re-run Maven", "To see the full")
+                for ln in combined_out.splitlines():
                     s = ln.strip()
-                    if any(k in s for k in ("Tests run:", "[ERROR]", "FAILED", "passed", "failed", "BUILD ")):
+                    if any(n in s for n in skip_noise):
+                        continue
+                    if any(k in s for k in ("Tests run:", "[ERROR]", "BUILD FAILURE", "BUILD SUCCESS", "FAILED")):
                         summary_line = f" | {s[:140]}"
-                        break
+                        if "[ERROR]" in s or "Tests run:" in s:
+                            break
                 await self._append_stream_note(
                     f"[Tool] run_command('{cmd}') {status_icon} ({res['elapsed_sec']}s){summary_line}"
                 )
@@ -1159,7 +1195,13 @@ class OrchestratorEngine:
                         True,
                         False,
                     )
-                if expected_target_files and not written_artifacts and self.config.write_files_to_disk and self.workspace.root:
+                if (
+                    not is_final_turn
+                    and expected_target_files
+                    and not written_artifacts
+                    and self.config.write_files_to_disk
+                    and self.workspace.root
+                ):
                     missing = [
                         p for p in expected_target_files
                         if p not in written_artifacts and not self.workspace.file_exists(p)
