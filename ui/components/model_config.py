@@ -174,11 +174,11 @@ class ModelConfigDialog:
             self.models = await self.ollama.list_models(include_context=True)
             if self.models:
                 self.status_label.text = f"Connected · {len(self.models)} local model(s) found"
-                # Auto-assign first model to any unassigned role
-                default_name = self.models[0].name
-                for role in AgentRole:
-                    if not self.config.roles[role].model:
-                        self.config.roles[role].model = default_name
+                # Skip while previewing another host: Save applies that one
+                if url.rstrip("/") == self.config.ollama_url.rstrip("/"):
+                    if self.config.reconcile_models([m.name for m in self.models]):
+                        save_config(self.config)
+                        self.on_saved()
             else:
                 self.status_label.text = "Connected · No models pulled yet (run `ollama pull ...`)"
         except Exception as exc:
@@ -191,10 +191,11 @@ class ModelConfigDialog:
         opts: dict[str, str] = {}
         for m in self.models:
             opts[m.name] = f"{m.name}  ({m.badge})" if m.badge else m.name
-        # Preserve already configured models even if offline
-        for rc in self.config.roles.values():
-            if rc.model and rc.model not in opts:
-                opts[rc.model] = rc.model
+        # Offline there is no installed list, so keep the configured models selectable
+        if not self.models:
+            for rc in self.config.roles.values():
+                if rc.model and rc.model not in opts:
+                    opts[rc.model] = rc.model
         return opts
 
     def _model_info_by_name(self, name: str) -> OllamaModelInfo | None:
@@ -227,10 +228,11 @@ class ModelConfigDialog:
 
         if self.fallback_model_select is not None:
             fb_opts = {"": "Auto-pick another installed model", **opts}
-            if self.config.fallback_model and self.config.fallback_model not in fb_opts:
-                fb_opts[self.config.fallback_model] = self.config.fallback_model
+            fallback = self.config.fallback_model or ""
+            if not self.models:
+                fb_opts.setdefault(fallback, fallback)
             self.fallback_model_select.options = fb_opts
-            self.fallback_model_select.value = self.config.fallback_model or ""
+            self.fallback_model_select.value = fallback if fallback in fb_opts else ""
             self.fallback_model_select.update()
 
         with self.roles_container:

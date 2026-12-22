@@ -121,6 +121,23 @@ class OrchestratorConfig(BaseModel):
     recent_folders: list[str] = Field(default_factory=list)
     roles: dict[AgentRole, RoleConfig] = Field(default_factory=default_role_configs)
 
+    def reconcile_models(self, installed: list[str]) -> bool:
+        """Point roles at installed models, replacing unassigned or deleted ones.
+
+        Call only with a list Ollama actually returned. An empty list changes nothing.
+        Returns True if anything changed."""
+        if not installed:
+            return False
+        changed = False
+        for rc in self.roles.values():
+            if rc.model not in installed:
+                rc.model = installed[0]
+                changed = True
+        if self.fallback_model and self.fallback_model not in installed:
+            self.fallback_model = ""  # Back to auto-pick
+            changed = True
+        return changed
+
 
 class OllamaModelInfo(BaseModel):
     name: str

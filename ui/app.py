@@ -6,7 +6,7 @@ from pathlib import Path
 from nicegui import app, ui
 
 from orchestrator.engine import OrchestratorEngine
-from orchestrator.models import AgentRole, RunStatus, TaskStatus
+from orchestrator.models import RunStatus, TaskStatus
 from orchestrator.ollama_client import OllamaClient
 from orchestrator.storage import list_runs, load_config, load_run, save_config
 from orchestrator.workspace import WorkspaceManager
@@ -392,15 +392,9 @@ async def studio_page() -> None:
                 models = await _ollama.list_models(include_context=False)
                 ollama_badge.text = f"Ollama Online · {len(models)} model(s)"
                 ollama_badge.style("color: #10b981;")
-                # Auto-fill unassigned roles with first available local model
-                if models:
-                    changed = False
-                    for role in AgentRole:
-                        if not _config.roles[role].model:
-                            _config.roles[role].model = models[0].name
-                            changed = True
-                    if changed:
-                        save_config(_config)
+                # Replace unassigned or deleted models with the first installed one
+                if _config.reconcile_models([m.name for m in models]):
+                    save_config(_config)
             except Exception:
                 ollama_badge.text = "Ollama Online"
                 ollama_badge.style("color: #10b981;")
