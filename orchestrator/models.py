@@ -310,6 +310,7 @@ class RunState(BaseModel):
     plan: Optional[DesignPlan] = None
     prior_plan: Optional[DesignPlan] = None  # Last finalized plan while the Director drafts a revision
     guidance: list[str] = Field(default_factory=list)  # Everything the user injected during the run
+    working_commands: list[str] = Field(default_factory=list)  # Recent build/test commands that succeeded
     review_history: list[ReviewVerdict] = Field(default_factory=list)
     feed: list[FeedEntry] = Field(default_factory=list)
     telemetry: TelemetrySnapshot = Field(default_factory=TelemetrySnapshot)

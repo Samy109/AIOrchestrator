@@ -535,6 +535,7 @@ class OrchestratorEngine:
             qa_feedback=feedback,
             review=review if iteration == 1 and task.revisions else None,
             user_guidance=self._standing_guidance(),
+            working_commands=self.state.working_commands,
         )
         res = await self._step(
             AgentRole.ENGINEER,
@@ -594,6 +595,7 @@ class OrchestratorEngine:
             num_ctx=self._num_ctx(AgentRole.QA),
             previous_verdict=previous,
             user_guidance=self._standing_guidance(),
+            working_commands=self.state.working_commands,
         )
         res = await self._step(
             AgentRole.QA, QA_SYSTEM, prompt, f"Cycle {cycle} · {task.id}: {task.title} · QA Audit (Iter {iteration})"
@@ -632,6 +634,7 @@ class OrchestratorEngine:
             cycle=cycle,
             num_ctx=self._num_ctx(AgentRole.REVIEW),
             user_guidance=self._standing_guidance(),
+            working_commands=self.state.working_commands,
         )
         res = await self._step(
             AgentRole.REVIEW, REVIEW_SYSTEM, prompt, f"Cycle {cycle} · Final Design Review auditing the complete design"

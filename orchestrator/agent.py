@@ -32,8 +32,7 @@ if TYPE_CHECKING:
 MAX_TURNS = {AgentRole.ENGINEER: 80, AgentRole.DIRECTOR: 60, AgentRole.QA: 40, AgentRole.REVIEW: 40}
 RETRY_DELAYS_SEC = (2.0, 6.0, 15.0)
 CHECKPOINT_AFTER_TURNS = 14
-LONG_THINKING_CHARS = 12_000
-LONG_THINKING_COOLDOWN = 4  # Turns between reminders
+MAX_WORKING_COMMANDS = 3
 
 
 @dataclass
@@ -92,6 +91,7 @@ class AgentStep:
             cycle=self.state.macro_cycle,
             expected_files=expected_files,
             on_plan=self._publish_plan,
+            on_working_command=self._remember_command,
         )
 
         self.messages: list[Message] = []
@@ -103,12 +103,17 @@ class AgentStep:
         self.turns_since_write = 0
         self._thinking_turns = 0
         self._new_thinking_block = True
-        self._last_brevity_turn = -LONG_THINKING_COOLDOWN
         self._thoughts: list[str] = []
         self._outputs: list[str] = []
 
     def _publish_plan(self, plan: DesignPlan) -> None:
         self.state.plan = plan
+
+    def _remember_command(self, command: str) -> None:
+        """Later steps start with fresh contexts; this saves them from working out the toolchain again."""
+        if len(command) <= 400 and "\n" not in command:
+            others = [c for c in self.state.working_commands if c != command]
+            self.state.working_commands = [command, *others][:MAX_WORKING_COMMANDS]
 
     # ── Conversation state ───────────────────────────────────────────────────
 
@@ -417,17 +422,6 @@ class AgentStep:
             nudge = call_nudge or nudge
         if nudge:
             self._say(nudge)
-        elif (
-            len(metrics.thinking) > LONG_THINKING_CHARS
-            and self.turns - self._last_brevity_turn >= LONG_THINKING_COOLDOWN
-        ):
-            # Appended rather than switching the think level mid-step, which would cost Ollama's prompt cache
-            self._last_brevity_turn = self.turns
-            self._say(
-                "[FOCUS] That turn's reasoning was very long and is preserved above. Build on the decisions you "
-                "already made instead of re-deriving them; reason in depth only about what is new or failing."
-            )
-            await self.engine.note("\n[Thinking] Long reasoning turn — reminding the model to build on it")
         return None
 
     async def _run_call(

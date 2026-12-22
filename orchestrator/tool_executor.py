@@ -75,6 +75,7 @@ class ToolExecutor:
         cycle: int,
         expected_files: Optional[list[str]] = None,
         on_plan: Callable[[DesignPlan], None] = lambda plan: None,
+        on_working_command: Callable[[str], None] = lambda command: None,
     ) -> None:
         self.role = role
         self.required_tool = required_tool
@@ -87,6 +88,7 @@ class ToolExecutor:
         self.cycle = cycle
         self.expected_files = [self._norm(p) for p in expected_files or []]
         self.on_plan = on_plan
+        self.on_working_command = on_working_command
 
         self.plan = DesignPlan(cycle=cycle)
         self.written: dict[str, FileArtifact] = {}
@@ -269,6 +271,8 @@ class ToolExecutor:
         if not is_check_command(command):
             return ""
         ran_tests = is_test_command(command) and (_RAN_TESTS_RE.search(blob) or not _NO_TESTS_RE.search(blob))
+        if ran_tests or not is_test_command(command):
+            self.on_working_command(command)
         if ran_tests or not is_test_command(self.failing_check):
             self.failing_check = ""  # A clean compile does not clear a failing test run
         if (
@@ -279,7 +283,6 @@ class ToolExecutor:
         ):
             return (
                 "[TESTS GREEN — SUBMIT NOW] All target files exist and your test run passed. "
-                "There are no hidden grading scripts; QA audits right after handoff. "
                 f"If the task's criteria are met, call `{self.required_tool}` on your next turn."
             )
         return ""
@@ -317,7 +320,10 @@ class ToolExecutor:
         verb = "added" if existing is None else "replaced"
         await self.note(f"\n[Tool] add_design_task({task.id}: '{title}' · {len(task.target_files)} file(s)) ✓ {verb}")
         await self.emit("state")
-        return ToolResult(f"OK: task {task.id} {verb}; the plan now has {len(self.plan.tasks)} task(s).")
+        return ToolResult(
+            f"OK: task {task.id} {verb}; the plan now has {len(self.plan.tasks)} task(s). "
+            "If any case in it still has two possible behaviors, call add_design_task again with the same id to settle it."
+        )
 
     # ── Completion ───────────────────────────────────────────────────────────
 

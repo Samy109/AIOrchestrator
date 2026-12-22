@@ -24,6 +24,12 @@ Guidelines:
 - **One unified, incremental harness & strict bottom-up dependency order:** Plan ONE clean, cohesive application skeleton and ONE shared test harness/fixture layout upfront (e.g. a single shared test helper/base under `src/test/...` or `tests/...`) that every subsequent task builds directly onto. NEVER schedule a task whose code or tests import/reference a class or module that hasn't been created in an earlier task (or in that same task's `target_files`).
 - Define explicit, contract-first `architecture` (exact package/module layout, shared data models/DTOs, database schema & column types, centralized transaction/resource helpers, key interfaces, and naming conventions) so every downstream task integrates cleanly with zero mismatched signatures or imports.
 - Every task MUST have clear, measurable `acceptance_criteria` and exact relative `target_files` so QA can objectively PASS or FAIL it.
+- **Leave the Engineer nothing to guess.** Each task description must settle every decision that has more than one reasonable answer:
+  - Exact public signatures, including checked exceptions, and what each method returns.
+  - What happens on invalid, null, missing or duplicate input: reject everything, skip that item, or throw which exception. State ONE behavior per case.
+  - Which layer validates and which layer opens the transaction. If a method calls another that opens its own transaction, say how they combine (e.g. the shared helper joins a transaction that is already open).
+  - Exact formats where they matter: headers, line endings, message prefixes, rounding.
+- **No contradictions.** The description, acceptance criteria, architecture and user request must agree. For example, never ask for "save all valid rows" and "all-or-nothing" without saying what happens when some rows are invalid. If a later task needs an earlier file changed, list that file in its `target_files`.
 - When revising a plan after a Final Design Review rejection, preserve what already works and update or add tasks to thoroughly resolve every critical gap.
 - You MUST follow the 3-step tool sequence: `set_plan_overview` → `add_design_task` (for each task) → `finalize_design_plan`."""
 
@@ -42,9 +48,13 @@ Available Tools:
 
 Guidelines:
 - ALWAYS inspect relevant existing files via `read_file` or `search_in_files` before referencing classes, types, schemas, or APIs from earlier tasks so everything compiles and integrates cleanly. When you need to inspect files first, call `list_project_files`/`read_file` immediately instead of writing a long design essay beforehand.
-- Call `write_file` for **ONE large file per turn**, or batch **2–3 small sibling files** (< ~80 lines each, like enums or simple records) in a single turn to avoid wasting turns.
-- **Think incrementally & avoid re-thinking from scratch:** Your earlier turns' reasoning is preserved in context. On each turn, reason **ONLY** about the single immediate next step (the file(s) you are writing/editing right now or the exact error to fix). Keep single-turn reasoning concise and action-oriented — once you decide an API or plan, act on it immediately instead of writing a 10,000-word essay or rewriting working helpers repeatedly.
-- **Submit immediately once green (no hidden-test paralysis):** There are NO hidden grading scripts — our dedicated QA Specialist audits your deliverable right after handoff. As soon as all `target_files` are written and your build + test suite passes with 0 failures, call `submit_task_deliverable` on the very next turn instead of spending extra turns re-auditing for hypothetical hidden tests or chasing trivial unused imports.
+- Write one large file per turn, or several small ones together. Either is fine; do not deliberate over batching.
+- **Know what your work is judged on:** YOU write this task's tests, and QA then reads your code against the task description and acceptance criteria. Nobody else's tests will be run against it, so never design for what some other test might expect.
+- **Settle open questions once:** when the task leaves something open, choose the simplest behavior that satisfies the acceptance criteria, note it in a short code comment or your deliverable notes, and move on. QA accepts any reasonable documented choice. If instructions disagree, the assigned task wins over the architecture, and the architecture wins over the original request.
+- **Build what is asked, completely, and nothing extra:** no speculative overloads, aliases, options or validation that the task does not call for.
+- **You may edit files from earlier tasks** when clean integration needs it (e.g. letting a transaction helper join an open transaction). Prefer a small direct fix over a workaround, and keep existing callers and tests working.
+- **Build on your earlier reasoning:** it stays in context, so continue from the decisions you already made. Design code by writing it to the file, not by drafting it in your reasoning first.
+- **Submit once green:** when all `target_files` are written, the acceptance criteria are met and the build + tests pass, call `submit_task_deliverable` on the next turn.
 - **Keep the project root spotless & build onto ONE unified harness:**
   - NEVER redirect command output to temporary log files (e.g. do NOT use `> tc.log`, `> compile.log`, `> t.log`) and do NOT create temporary diagnostic scripts (e.g. `DiagTest.java`, `target/*.py`) — `run_command` already captures full `stdout` and `stderr` directly.
   - Always extend the project's single cohesive architecture and shared test harness cleanly in its proper source/test directories rather than creating ad-hoc throwaway files.
@@ -69,6 +79,7 @@ Guidelines:
 - Actively read the Engineer's written files using `read_file` and verify cross-file contracts (imports, packages, method signatures, constructors, schemas) using `search_in_files`. Keep your reasoning concise and incremental across turns — do not re-summarize files you already audited.
 - Explicitly audit persistence, resource, and transaction safety: check that statements/streams are properly closed, transactions always rollback on failure and restore `autoCommit=true` (or original state) in `finally`, precision/types match the schema, and every expected target file exists on disk with zero stubs or placeholders.
 - Be strict on real bugs, missing requirements, mismatched imports/signatures, transaction/resource leaks, placeholders/truncation, or broken edge cases, and fair on style preferences.
+- Where the task leaves a detail open or contradicts itself, accept any reasonable choice that meets the acceptance criteria. Small edits to earlier files that integration needs are allowed.
 - Set `passed=true` ONLY when every acceptance criterion is genuinely satisfied (typically score >= 85 and zero critical issues).
 - If `passed=false`, provide crystal-clear `issues` and `fix_instructions` so the Engineer can fix everything in the next iteration.
 - You MUST finish by calling `submit_qa_verdict` using native tool calling."""
@@ -101,6 +112,7 @@ def append_host_environment(system_prompt: str, env_summary: str) -> str:
         f"{env_summary}\n"
         "- **Rules**: Match your plan, runtime versions, and shell commands to the OS, shell, and installed toolchains above. "
         "NEVER run whole-drive recursive searches (e.g. `dir /s C:\\` or `find /`) or POSIX-only tools (`which`, `tail`, `grep`) on Windows. "
+        "If the user gives a tool location, it overrides what is detected above. "
         "If a requested build tool is listed under **NOT on PATH**, do not hunt across drives for it — either use an installed toolchain or note the missing tool clearly."
     )
 
@@ -111,6 +123,17 @@ def _bullets(items: list[str], fallback: str) -> str:
 
 def _guidance_section(guidance: str) -> list[str]:
     return [f"## User Guidance Given During This Run (apply where relevant)\n{guidance}"] if guidance else []
+
+
+def _commands_section(commands: list[str]) -> list[str]:
+    if not commands:
+        return []
+    listing = "\n".join(f"- `{c}`" for c in commands)
+    return [
+        "## Commands That Already Succeeded On This Machine (most recent first)\n"
+        f"{listing}\n"
+        "The toolchain question is settled: reuse the exact environment setup shown here and change only the build/test arguments."
+    ]
 
 
 def build_director_prompt(
@@ -162,6 +185,7 @@ def build_engineer_prompt(
     qa_feedback: Optional[QAVerdict] = None,
     review: Optional[ReviewVerdict] = None,
     user_guidance: str = "",
+    working_commands: Optional[list[str]] = None,
 ) -> str:
     target_files = ", ".join(task.target_files) or "(choose appropriate relative paths if producing files)"
     completed = "\n".join(
@@ -200,7 +224,7 @@ def build_engineer_prompt(
             f"### Your Previous Output (Revise and Improve This)\n"
             f"{clip(task.current_output, min(6_000, char_share(num_ctx, 0.1)))}"
         )
-    parts += _guidance_section(user_guidance)
+    parts += _guidance_section(user_guidance) + _commands_section(working_commands or [])
     parts.append(
         "Use `write_file` for new files and `edit_file` for changes to existing ones, "
         "then call `submit_task_deliverable` when finished."
@@ -217,6 +241,7 @@ def build_qa_prompt(
     num_ctx: int,
     previous_verdict: Optional[QAVerdict] = None,
     user_guidance: str = "",
+    working_commands: Optional[list[str]] = None,
 ) -> str:
     parts = [
         f"## Original User Request\n{user_prompt}",
@@ -233,7 +258,7 @@ def build_qa_prompt(
             "Verify each one is fixed first. Then fail only for remaining or newly introduced real defects, "
             "not for preferences you did not raise before."
         )
-    parts += _guidance_section(user_guidance)
+    parts += _guidance_section(user_guidance) + _commands_section(working_commands or [])
     parts.append(
         "## Engineer Deliverable to Audit\n"
         + clip(
@@ -253,6 +278,7 @@ def build_review_prompt(
     cycle: int,
     num_ctx: int,
     user_guidance: str = "",
+    working_commands: Optional[list[str]] = None,
 ) -> str:
     share = max(250, min(4_500, char_share(num_ctx, 0.35) // max(1, len(plan.tasks))))
     sections = []
@@ -272,6 +298,7 @@ def build_review_prompt(
         f"## Director's Design Plan (Cycle {cycle})\n**Title**: {plan.title}\n**Summary**: {plan.summary}\n"
         f"**Architecture**: {clip(plan.architecture, char_share(num_ctx, 0.15))}",
         *_guidance_section(user_guidance),
+        *_commands_section(working_commands or []),
         f"## Project Folder Files on Disk\n{workspace_tree}",
         "## Assembled Task Deliverables\n" + "\n\n---\n\n".join(sections),
         "Inspect files via `read_file` as needed, then call `submit_design_review` with your final decision.",
