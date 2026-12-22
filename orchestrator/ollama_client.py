@@ -57,6 +57,13 @@ def _is_tool_parse_error(msg: str) -> bool:
         or "error parsing tool" in low
         or "failed to parse tool" in low
         or "repair failed to produce valid json" in low
+        or "xml syntax error" in low
+        or "\\u003cfunction" in low
+        or "<function" in low
+        or "\\u003cparameter" in low
+        or "<parameter" in low
+        or "\\u003ctool_call" in low
+        or "<tool_call" in low
     )
 
 
@@ -255,7 +262,7 @@ class OllamaClient:
             "options": {
                 "num_ctx": int(num_ctx),
                 "temperature": float(temperature),
-                "repeat_penalty": 1.12,
+                "repeat_penalty": 1.05,
                 "repeat_last_n": 256,
             },
         }

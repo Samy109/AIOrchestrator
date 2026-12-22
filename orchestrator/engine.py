@@ -402,6 +402,7 @@ class OrchestratorEngine:
         total_chars = 0
         for m in messages:
             total_chars += len(str(m.get("content") or ""))
+            total_chars += len(str(m.get("thinking") or ""))
             if m.get("tool_calls"):
                 total_chars += len(json.dumps(m["tool_calls"]))
         return total_chars // 3
@@ -417,6 +418,13 @@ class OrchestratorEngine:
         2. Supersedes an older read_file ONLY if a newer edit/write modified that file OR the exact same (path, start, end) was re-read.
         3. Keeps up to min(72% num_ctx, 52,000 tokens) and the last 14 messages intact; clears read_counts for any compacted read so the model is NEVER locked out of a file it can no longer see."""
         trimmed = [dict(m) for m in messages]
+
+        # Working-memory cap: roomy enough (52K) to hold 10+ full files simultaneously, while stopping 100K rot
+        budget = max(2048, min(int(num_ctx * 0.72), 52_000))
+        # KV-Cache Fast Path: while comfortably under budget, keep messages strictly append-only!
+        # Mutating earlier tool outputs mid-task invalidates Ollama's KV-cache prefix (costing 40-70s TTFT on large models).
+        if self._estimate_messages_tokens(trimmed) <= budget:
+            return trimmed
 
         # Pass 0: Deduplicate identical repeated commands & pre-edit/identical read_file chunks
         seen_commands: set[str] = set()
@@ -473,8 +481,16 @@ class OrchestratorEngine:
                 else:
                     seen_read_ranges.add(rkey)
 
-        # Working-memory cap: roomy enough (52K) to hold 10+ full files simultaneously, while stopping 100K rot
-        budget = max(2048, min(int(num_ctx * 0.72), 52_000))
+        if self._estimate_messages_tokens(trimmed) <= budget:
+            return trimmed
+
+        # Pass 0.5: Strip older assistant thinking FIRST (preserving the latest 8 messages' thinking)
+        # so ancient reasoning never evicts active read_file outputs.
+        for idx in range(2, max(2, len(trimmed) - 8)):
+            m = trimmed[idx]
+            if m.get("role") == "assistant" and m.get("thinking"):
+                m.pop("thinking", None)
+
         if self._estimate_messages_tokens(trimmed) <= budget:
             return trimmed
 
@@ -816,16 +832,16 @@ class OrchestratorEngine:
                 consecutive_failures += 1
                 self.state.telemetry.tool_strikes = consecutive_failures
                 await self._append_stream_note(
-                    f"\n[Tool Strike {consecutive_failures}/{max_failures}] {current_model} emitted malformed tool-call JSON: {tcse}"
+                    f"\n[Tool Strike {consecutive_failures}/{max_failures}] {current_model} emitted malformed tool-call syntax: {tcse}"
                 )
                 messages.append(
                     {
                         "role": "user",
                         "content": (
                             f"TOOL CALL FAILED (Attempt {consecutive_failures}/{max_failures}): "
-                            f"Ollama rejected your tool call because the JSON arguments were malformed ({tcse}). "
+                            f"Ollama rejected your tool call because the tool syntax/arguments were malformed ({tcse}). "
                             f"Emit ONLY ONE tool call in this turn (do not batch multiple tool calls together) "
-                            f"with clean, strictly valid UTF-8 JSON arguments."
+                            f"with strictly valid, properly closed UTF-8 arguments and concise text."
                         ),
                     }
                 )
@@ -860,23 +876,35 @@ class OrchestratorEngine:
                     self.state.telemetry.tps_history = self.state.telemetry.tps_history[-48:]
 
                 if step_metrics.tool_calls:
-                    # Keep exact assistant tool_calls intact (never replace content with placeholder strings
-                    # that the model could mimic in subsequent write_file calls).
-                    messages.append(
-                        {
-                            "role": "assistant",
-                            "content": step_metrics.content or "",
-                            "tool_calls": [
-                                {
-                                    "function": {
-                                        "name": tc.name,
-                                        "arguments": tc.arguments,
-                                    }
+                    # Keep exact assistant tool_calls AND interleaved thinking intact!
+                    # Preserving `thinking` across tool turns lets reasoning models (Mistral, Qwen,
+                    # DeepSeek, Gemma) remember decisions already made instead of re-thinking the
+                    # entire task from scratch on every turn, AND keeps Ollama's KV-cache prefix hot.
+                    assistant_msg: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": step_metrics.content or "",
+                        "tool_calls": [
+                            {
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": tc.arguments,
                                 }
-                                for tc in step_metrics.tool_calls
-                            ],
-                        }
-                    )
+                            }
+                            for tc in step_metrics.tool_calls
+                        ],
+                    }
+                    if step_metrics.thinking:
+                        # Keep thinking VERBATIM (never .strip()!) so rendered tokens match
+                        # Ollama's KV-cache prefix byte-for-byte across consecutive tool turns.
+                        t_text = step_metrics.thinking
+                        if len(t_text) > 24_000:
+                            t_text = (
+                                t_text[:8_000]
+                                + "\n... [middle thinking condensed] ...\n"
+                                + t_text[-15_500:]
+                            )
+                        assistant_msg["thinking"] = t_text
+                    messages.append(assistant_msg)
 
                     any_valid_call = False
                     blind_spot_nudge: Optional[str] = None
@@ -970,6 +998,26 @@ class OrchestratorEngine:
                                     else:
                                         last_cmd_error_sig = ""
                                         same_error_streak = 0
+                                        # Post-Green Submit Nudge: once tests actually pass AND all target files exist,
+                                        # stop Engineer from wasting 15-20 min chasing hypothetical "hidden tests"!
+                                        cmd_low = str(parsed_cmd.get("command") or "").lower()
+                                        is_test_run = (
+                                            ("test" in cmd_low and "test-compile" not in cmd_low)
+                                            or "pytest" in cmd_low
+                                            or "tests run:" in out_blob.lower()
+                                        )
+                                        if role == AgentRole.ENGINEER and is_test_run:
+                                            still_missing = [
+                                                p
+                                                for p in (expected_target_files or [])
+                                                if p not in written_artifacts and not self.workspace.file_exists(p)
+                                            ]
+                                            if not still_missing and (written_artifacts or expected_target_files):
+                                                blind_spot_nudge = (
+                                                    "[TESTS GREEN — SUBMIT NOW] All target files exist on disk and your test run passed (exit 0). "
+                                                    "There are NO hidden grading scripts — our QA Specialist audits right after handoff. "
+                                                    f"Call `{required_tool}` on your very next turn without wasting extra turns on micro-polish."
+                                                )
                             except Exception:
                                 pass
 
