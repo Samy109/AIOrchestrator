@@ -19,9 +19,9 @@ flowchart LR
 
 ## Features
 
-- **Native Ollama Tool Calling & 3-Strike Fallback**: Every role uses strict native Ollama tool calling (`set_plan_overview`, `add_design_task`, `finalize_design_plan`, `write_file`, `edit_file`, line-numbered `read_file`, `search_in_files`, `list_project_files`, sandboxed `run_command` for live builds/tests, `submit_task_deliverable`, `submit_qa_verdict`, `submit_design_review`). If a model fails tool calling 3 times, the harness automatically switches to a fallback model to complete that step.
+- **Native Ollama Tool Calling & 3-Strike Fallback**: Every role uses strict native Ollama tool calling (`set_plan_overview`, `add_design_task`, `finalize_design_plan`, `write_file`, `edit_file`, line-numbered `read_file`, `search_in_files`, `list_project_files`, `run_command` for live builds/tests, `submit_task_deliverable`, `submit_qa_verdict`, `submit_design_review`). If a model fails tool calling 3 times, the harness automatically switches to a fallback model to complete that step.
 - **Self-Correcting Local LLM Harness**: Built-in real-time verbatim repetition-loop breaker, redundant re-read loop guard, graceful final-turn tool lock, automatic context-window budget trimming (preserving `system` + `user` messages), `read_file` path-suggestion hints, universal resume from any task/state, and automatic VRAM model unloading between role switches (dual-GPU friendly).
-- **Per-Role Local Model & Context Limit (`num_ctx`) Control**: Assign any locally installed Ollama model to each role, set custom context limits (`4K`–`256K` presets or custom values), temperature, `keep_alive`, and optional custom system prompts.
+- **Per-Role Local Model & Context Limit (`num_ctx`) Control**: Assign any locally installed Ollama model to each role, set custom context limits (`4K`–`256K` presets or custom values, used in full), temperature, `keep_alive`, thinking level, and optional custom system prompts.
 - **Full Real-Time Streaming & Telemetry**: Always-visible live **Thinking / Reasoning** stream, live output & tool console (with `Ctrl+A` / `Ctrl+C` and one-click Copy buttons), rolling `tok/s` readout & sparkline, context window usage bar, TTFT, elapsed time, and VRAM status.
 - **Visual Pipeline & Task Tracker**: Animated 4-node workflow bar showing active models and loop counters (`Cycle`, `Task`, `Engineer ↔ QA Loop`), paired with the Director's interactive task plan sidebar.
 - **Project Folder Creation & Direct Disk Writes**: Browse or create a target project folder (with native Windows OS folder picker), automatically write generated files safely inside it, and inspect them in the live **Project Files** explorer.
@@ -38,4 +38,21 @@ flowchart LR
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
 .venv\Scripts\python main.py
+```
+
+## Getting the Most Speed
+
+- **Give roles that share a model the same context limit.** Ollama reloads a model whenever `num_ctx` changes, so a mismatch means a full reload at every Engineer ↔ QA handoff. The app warns you when this happens.
+- **Size the context to what you need.** A larger `num_ctx` takes VRAM away from the model itself, and whatever no longer fits runs from much slower system RAM. `ollama ps` shows the split.
+- **Check where the time goes.** Each entry in the Handoff Timeline reports its turns, model time, prompt processing and model loading.
+- **Lower Thinking for routine roles** in *Models & Context* if you accept less reasoning there. The default leaves it to the model.
+
+## Safety
+
+`run_command` runs with your own user account inside the project folder. It blocks a few classic destructive commands, but it is **not a sandbox**: turn it off in *Models & Context* if you do not trust the model or the prompt.
+
+## Tests
+
+```bash
+.venv\Scripts\python -m unittest
 ```

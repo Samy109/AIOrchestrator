@@ -21,6 +21,7 @@ class PipelineHeader:
 
     def __init__(self, on_configure_role: Optional[Callable[[], None]] = None) -> None:
         self.on_configure_role = on_configure_role
+        self._signature: object = None
         self._card = ui.card().classes("w-full studio-card p-3.5 gap-2.5")
         with self._card:
             self._top_row = ui.row().classes("w-full items-center justify-between flex-wrap gap-2")
@@ -41,7 +42,7 @@ class PipelineHeader:
             if active_task and active_task.qa_iteration > 0:
                 qa_text = f"Eng ↔ QA Loop {active_task.qa_iteration}/{config.max_qa_loops}"
         elif state.status == RunStatus.COMPLETED:
-            task_text = "All Tasks Verified & Approved"
+            task_text = "All Tasks Verified & Approved" if state.approved else "Finished With Open Review Findings"
 
         status_color = {
             RunStatus.IDLE: "#64748b",
@@ -51,6 +52,14 @@ class PipelineHeader:
             RunStatus.STOPPED: "#64748b",
             RunStatus.ERROR: "#f43f5e",
         }.get(state.status, "#64748b")
+
+        signature = (
+            state.status, active, cycle_text, task_text, qa_text,
+            tuple((config.roles[r].model, config.roles[r].num_ctx) for r in roles_order),
+        )
+        if signature == self._signature:
+            return
+        self._signature = signature
 
         # Rebuild top status strip
         self._top_row.clear()

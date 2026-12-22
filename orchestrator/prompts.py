@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from typing import Optional
 
-from .models import DesignPlan, DesignTask, QAVerdict, ReviewVerdict
+from .context import char_share, clip
+from .models import DesignPlan, DesignTask, QAVerdict, ReviewVerdict, TaskStatus
 
 
 DIRECTOR_SYSTEM = """You are the Team Management Director in a high-precision multi-agent AI engineering studio.
@@ -35,7 +36,7 @@ Available Tools:
 - `read_file`: Read existing files so your code/design integrates cleanly with exact imports, class names, and method signatures.
 - `search_in_files`: Search across the project for existing symbols, interfaces, or contracts before referencing them.
 - `write_file`: Create new files or write complete files directly in the project folder (never use placeholders or '... rest of code ...').
-- `edit_file`: Make fast, surgical targeted replacements in existing files instead of rewriting large files from scratch.
+- `edit_file`: Make fast, surgical targeted replacements in existing files instead of rewriting large files from scratch. The `target` must be unique in the file.
 - `run_command`: Run build/compile/test commands (e.g. `mvn -B test-compile`, `mvn -B test`, `pytest`) inside the project folder to verify your code actually compiles and passes tests before handing off. Avoid `-q` when debugging failures so full error/stack-trace output is visible immediately.
 - `submit_task_deliverable`: REQUIRED — call this tool once you have written all required files to hand off your completed work to QA.
 
@@ -74,7 +75,7 @@ Guidelines:
 
 
 REVIEW_SYSTEM = """You are the Final Design Review Agent — the ultimate quality gatekeeper.
-Every individual task has passed QA. Now you must meticulously inspect the ENTIRE assembled design and all generated files against the original user prompt for end-to-end accuracy, coherence, cross-task integration, completeness, and polish.
+Each task has been through QA; any marked UNVERIFIED never passed and needs your closest attention. Now you must meticulously inspect the ENTIRE assembled design and all generated files against the original user prompt for end-to-end accuracy, coherence, cross-task integration, completeness, and polish.
 
 Available Tools:
 - `list_project_files`: Inspect all files in the project folder.
@@ -104,6 +105,14 @@ def append_host_environment(system_prompt: str, env_summary: str) -> str:
     )
 
 
+def _bullets(items: list[str], fallback: str) -> str:
+    return "\n".join(f"- {item}" for item in items) or f"- {fallback}"
+
+
+def _guidance_section(guidance: str) -> list[str]:
+    return [f"## User Guidance Given During This Run (apply where relevant)\n{guidance}"] if guidance else []
+
+
 def build_director_prompt(
     user_prompt: str,
     workspace_tree: str,
@@ -118,22 +127,24 @@ def build_director_prompt(
     ]
     if cycle > 1 and previous_plan and review_verdict:
         prev_tasks = "\n".join(
-            f"- {t.id}: {t.title} (status={t.status.value})" for t in previous_plan.tasks
+            f"- {t.id}: {t.title} (status={t.status.value}; files: {', '.join(t.target_files) or 'none'})\n"
+            f"  {clip(t.description, 300, '...')}"
+            for t in previous_plan.tasks
         )
-        gaps = "\n".join(f"- {g}" for g in review_verdict.critical_gaps) or "- (see instructions)"
         parts.append(
             f"## Macro Cycle {cycle} — Final Design Review Rejection\n"
             f"**Previous Plan Title**: {previous_plan.title}\n"
+            f"**Previous Architecture**:\n{previous_plan.architecture}\n\n"
             f"**Previous Tasks**:\n{prev_tasks}\n\n"
             f"**Review Score**: {review_verdict.score}/100\n"
             f"**Review Summary**: {review_verdict.summary}\n"
-            f"**Critical Gaps**:\n{gaps}\n"
+            f"**Critical Gaps**:\n{_bullets(review_verdict.critical_gaps, '(see instructions)')}\n"
             f"**Affected Tasks**: {', '.join(review_verdict.affected_task_ids) or 'All'}\n"
             f"**Revision Instructions**:\n{review_verdict.revision_instructions}\n\n"
-            "Revise the Design Plan using `set_plan_overview`, `add_design_task` (for each task), and `finalize_design_plan` to resolve every gap completely."
+            "Rebuild the plan so every gap is resolved. Re-add tasks that already work with the SAME id and target files: "
+            "they are kept as done and not re-run. Rewrite affected tasks to say exactly what must change, and use NEW ids for new work."
         )
-    if user_guidance:
-        parts.append(f"## Additional User Guidance\n{user_guidance}")
+    parts += _guidance_section(user_guidance)
     parts.append(
         "Build the plan incrementally via tool calls: first `set_plan_overview`, then `add_design_task` for each task, then `finalize_design_plan`."
     )
@@ -145,59 +156,53 @@ def build_engineer_prompt(
     plan: DesignPlan,
     task: DesignTask,
     completed_tasks: list[DesignTask],
+    num_ctx: int,
     workspace_tree: str = "",
     api_index: str = "",
     qa_feedback: Optional[QAVerdict] = None,
+    review: Optional[ReviewVerdict] = None,
     user_guidance: str = "",
 ) -> str:
-    criteria = "\n".join(f"- {c}" for c in task.acceptance_criteria) or "- Complete the task thoroughly."
-    target_files = ", ".join(task.target_files) if task.target_files else "(choose appropriate relative paths if producing files)"
+    target_files = ", ".join(task.target_files) or "(choose appropriate relative paths if producing files)"
+    completed = "\n".join(
+        f"- **{ct.id}: {ct.title}** (Files: {', '.join(f.path for f in ct.current_files) or 'none'}) — "
+        + clip(ct.current_output, 450, "... [use read_file to inspect full files]")
+        for ct in completed_tasks
+    )
 
-    completed_ctx_parts = []
-    for ct in completed_tasks:
-        snippet = ct.current_output[:450].strip()
-        if len(ct.current_output) > 450:
-            snippet += " ... [use read_file to inspect full files]"
-        files_str = ", ".join(f.path for f in ct.current_files)
-        completed_ctx_parts.append(
-            f"- **{ct.id}: {ct.title}** (Files: {files_str or 'none'}) — {snippet}"
-        )
-    completed_ctx = "\n".join(completed_ctx_parts) if completed_ctx_parts else "(None yet — this is the first task.)"
-
+    # Stable sections come first so consecutive steps share as much of Ollama's cached prefix as possible
     parts = [
         f"## Original User Request\n{user_prompt}",
-        f"## Design Plan Overview\n**Title**: {plan.title}\n**Summary**: {plan.summary}\n**Architecture**: {plan.architecture}",
+        f"## Design Plan Overview\n**Title**: {plan.title}\n**Summary**: {plan.summary}\n"
+        f"**Architecture**: {clip(plan.architecture, char_share(num_ctx, 0.15))}",
+        f"## Previously Completed Tasks\n{clip(completed, char_share(num_ctx, 0.1)) or '(None yet — this is the first task.)'}",
         f"## Current Project Folder Files on Disk\n{workspace_tree or '(empty)'}",
     ]
-    if api_index and api_index != "(no source symbols indexed yet)":
+    if api_index:
+        parts.append(f"## Existing Project API & Symbol Index (Exact Signatures on Disk)\n{api_index}")
+    parts.append(
+        f"## YOUR ASSIGNED TASK ({task.id}: {task.title})\n{task.description}\n\n"
+        f"**Target Files**: {target_files}\n"
+        f"**Acceptance Criteria**:\n{_bullets(task.acceptance_criteria, 'Complete the task thoroughly.')}"
+    )
+    if review and not review.approved:
         parts.append(
-            f"## Existing Project API & Symbol Index (Exact Signatures on Disk)\n{api_index}"
+            "## WHY THIS TASK WAS REOPENED (Final Design Review)\n"
+            f"{review.summary}\n**Critical Gaps**:\n{_bullets(review.critical_gaps, 'See instructions')}\n"
+            f"**Instructions**: {review.revision_instructions}\nFix the parts that concern this task."
         )
-    parts.extend([
-        f"## Previously Completed Tasks\n{completed_ctx}",
-        (
-            f"## YOUR ASSIGNED TASK ({task.id}: {task.title})\n"
-            f"{task.description}\n\n"
-            f"**Target Files**: {target_files}\n"
-            f"**Acceptance Criteria**:\n{criteria}"
-        ),
-    ])
-
     if qa_feedback:
-        issues = "\n".join(f"- {i}" for i in qa_feedback.issues) or "- See fix instructions"
         parts.append(
             f"## QA REVISION REQUIRED (Iteration {qa_feedback.iteration} — Score {qa_feedback.score}/100)\n"
             f"**Summary**: {qa_feedback.summary}\n"
-            f"**Issues Found**:\n{issues}\n"
+            f"**Issues Found**:\n{_bullets(qa_feedback.issues, 'See fix instructions')}\n"
             f"**Fix Instructions**:\n{qa_feedback.fix_instructions}\n\n"
-            f"### Your Previous Output (Revise and Improve This)\n{task.current_output[:6000]}"
+            f"### Your Previous Output (Revise and Improve This)\n"
+            f"{clip(task.current_output, min(6_000, char_share(num_ctx, 0.1)))}"
         )
-
-    if user_guidance:
-        parts.append(f"## Additional User Guidance\n{user_guidance}")
-
+    parts += _guidance_section(user_guidance)
     parts.append(
-        "Use `write_file` to write every required file directly to the project folder, "
+        "Use `write_file` for new files and `edit_file` for changes to existing ones, "
         "then call `submit_task_deliverable` when finished."
     )
     return "\n\n".join(parts)
@@ -209,22 +214,36 @@ def build_qa_prompt(
     task: DesignTask,
     engineer_output: str,
     iteration: int,
+    num_ctx: int,
+    previous_verdict: Optional[QAVerdict] = None,
+    user_guidance: str = "",
 ) -> str:
-    criteria = "\n".join(f"- {c}" for c in task.acceptance_criteria) or "- Meets task description cleanly."
-    target_files = ", ".join(task.target_files) if task.target_files else "(none specified)"
-    written_files = ", ".join(f.path for f in task.current_files) or "(no files written)"
-
-    return (
-        f"## Original User Request\n{user_prompt}\n\n"
-        f"## Plan Architecture\n{plan.architecture}\n\n"
-        f"## Task Under Audit ({task.id}: {task.title}) — QA Iteration {iteration}\n"
-        f"{task.description}\n\n"
-        f"**Expected Target Files**: {target_files}\n"
-        f"**Files Written by Engineer**: {written_files}\n"
-        f"**Acceptance Criteria**:\n{criteria}\n\n"
-        f"## Engineer Deliverable to Audit\n{engineer_output}\n\n"
-        "Use `read_file` if you want to inspect any file on disk, then call `submit_qa_verdict` with your verdict."
+    parts = [
+        f"## Original User Request\n{user_prompt}",
+        f"## Plan Architecture\n{clip(plan.architecture, char_share(num_ctx, 0.15))}",
+        f"## Task Under Audit ({task.id}: {task.title}) — QA Iteration {iteration}\n{task.description}\n\n"
+        f"**Expected Target Files**: {', '.join(task.target_files) or '(none specified)'}\n"
+        f"**Files Written by Engineer**: {', '.join(f.path for f in task.current_files) or '(no files written)'}\n"
+        f"**Acceptance Criteria**:\n{_bullets(task.acceptance_criteria, 'Meets task description cleanly.')}",
+    ]
+    if previous_verdict and not previous_verdict.passed:
+        parts.append(
+            "## Issues From the Previous QA Round\n"
+            f"{_bullets(previous_verdict.issues, previous_verdict.summary)}\n"
+            "Verify each one is fixed first. Then fail only for remaining or newly introduced real defects, "
+            "not for preferences you did not raise before."
+        )
+    parts += _guidance_section(user_guidance)
+    parts.append(
+        "## Engineer Deliverable to Audit\n"
+        + clip(
+            engineer_output,
+            char_share(num_ctx, 0.25),
+            "... [deliverable truncated; use read_file for the complete files on disk]",
+        )
     )
+    parts.append("Use `read_file` to inspect files on disk, then call `submit_qa_verdict` with your verdict.")
+    return "\n\n".join(parts)
 
 
 def build_review_prompt(
@@ -232,29 +251,29 @@ def build_review_prompt(
     plan: DesignPlan,
     workspace_tree: str,
     cycle: int,
+    num_ctx: int,
+    user_guidance: str = "",
 ) -> str:
-    task_sections = []
+    share = max(250, min(4_500, char_share(num_ctx, 0.35) // max(1, len(plan.tasks))))
+    sections = []
     for t in plan.tasks:
-        files_str = ", ".join(f.path for f in t.current_files) or "none"
-        last_qa = t.qa_history[-1] if t.qa_history else None
-        qa_badge = f"QA Score: {last_qa.score}/100 ({'PASS' if last_qa.passed else 'FAIL'})" if last_qa else "No QA"
-        output_excerpt = t.current_output[:4500]
-        if len(t.current_output) > 4500:
-            output_excerpt += "\n... [truncated]"
-        task_sections.append(
-            f"### {t.id}: {t.title} [{qa_badge}]\n"
-            f"**Files**: {files_str}\n\n"
-            f"{output_excerpt}"
+        qa = t.qa_history[-1] if t.qa_history else None
+        badge = f"QA Score: {qa.score}/100 ({'PASS' if qa.passed else 'FAIL'})" if qa else "No QA"
+        if t.status == TaskStatus.UNVERIFIED:
+            badge = f"UNVERIFIED — QA never passed this. {badge}"
+            if qa and qa.issues:
+                badge += f" Open issues: {'; '.join(qa.issues)}"
+        sections.append(
+            f"### {t.id}: {t.title} [{badge}]\n"
+            f"**Files**: {', '.join(f.path for f in t.current_files) or 'none'}\n\n{clip(t.current_output, share)}"
         )
-
-    assembled = "\n\n---\n\n".join(task_sections)
-    return (
-        f"## Original User Request\n{user_prompt}\n\n"
-        f"## Director's Design Plan (Cycle {cycle})\n"
-        f"**Title**: {plan.title}\n"
-        f"**Summary**: {plan.summary}\n"
-        f"**Architecture**: {plan.architecture}\n\n"
-        f"## Project Folder Files on Disk\n{workspace_tree}\n\n"
-        f"## Assembled Task Deliverables\n{assembled}\n\n"
-        "Inspect any files via `read_file` if needed, then call `submit_design_review` with your final decision."
-    )
+    parts = [
+        f"## Original User Request\n{user_prompt}",
+        f"## Director's Design Plan (Cycle {cycle})\n**Title**: {plan.title}\n**Summary**: {plan.summary}\n"
+        f"**Architecture**: {clip(plan.architecture, char_share(num_ctx, 0.15))}",
+        *_guidance_section(user_guidance),
+        f"## Project Folder Files on Disk\n{workspace_tree}",
+        "## Assembled Task Deliverables\n" + "\n\n---\n\n".join(sections),
+        "Inspect files via `read_file` as needed, then call `submit_design_review` with your final decision.",
+    ]
+    return "\n\n".join(parts)

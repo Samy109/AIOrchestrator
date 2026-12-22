@@ -11,11 +11,22 @@ if not exist ".venv\Scripts\pythonw.exe" (
         pause
         exit /b 1
     )
-    ".venv\Scripts\pip.exe" install -r requirements.txt
+)
+
+rem Install when requirements changed, or when an earlier install was interrupted
+fc /b requirements.txt ".venv\requirements.installed" >nul 2>&1
+if errorlevel 1 (
+    echo Installing dependencies...
+    ".venv\Scripts\python.exe" -m pip install -r requirements.txt
     if errorlevel 1 (
-        echo [Error] Dependency installation failed.
-        pause
-        exit /b 1
+        ".venv\Scripts\python.exe" -c "import nicegui, webview, httpx, pydantic" >nul 2>&1
+        if errorlevel 1 (
+            echo [Error] Dependency installation failed.
+            pause
+            exit /b 1
+        )
+    ) else (
+        copy /y requirements.txt ".venv\requirements.installed" >nul
     )
 )
 

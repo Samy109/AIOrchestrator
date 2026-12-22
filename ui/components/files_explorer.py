@@ -6,6 +6,7 @@ from typing import Optional
 
 from nicegui import ui
 
+from orchestrator.engine import code_block
 from orchestrator.workspace import WorkspaceManager
 
 
@@ -59,8 +60,7 @@ class FilesExplorerPanel:
         if lang == "md":
             self.preview_md.content = content
         else:
-            fence = "````" if "```" in content else "```"
-            self.preview_md.content = f"{fence}{lang}\n{content}\n{fence}"
+            self.preview_md.content = code_block(content, lang)
 
     def refresh(self) -> None:
         self.file_list.clear()

@@ -69,13 +69,26 @@ CONTEXT_PRESETS: list[tuple[str, int]] = [
 ]
 
 
+THINK_OPTIONS: dict[str, str] = {
+    "": "Model default",
+    "off": "Off (fastest)",
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+}
+
+
 class TaskStatus(str, Enum):
     PENDING = "pending"
     ENGINEERING = "engineering"
     QA_REVIEW = "qa_review"
     REVISING = "revising"
     PASSED = "passed"
+    UNVERIFIED = "unverified"  # QA loop limit reached without a PASS
     NEEDS_REVISION = "needs_revision"
+
+
+DONE_STATUSES = frozenset({TaskStatus.PASSED, TaskStatus.UNVERIFIED})
 
 
 class RunStatus(str, Enum):
@@ -92,14 +105,16 @@ class RoleConfig(BaseModel):
     num_ctx: int = 16384
     temperature: float = 0.35
     keep_alive: str = "10m"
+    think: str = ""  # "" = model default, else "off", "low", "medium", "high"
     system_prompt_override: str = ""
 
 
 def default_role_configs() -> dict[AgentRole, RoleConfig]:
+    # Equal num_ctx everywhere: Ollama reloads a model whenever its context size changes
     return {
-        AgentRole.DIRECTOR: RoleConfig(model="", num_ctx=16384, temperature=0.4),
+        AgentRole.DIRECTOR: RoleConfig(model="", num_ctx=32768, temperature=0.4),
         AgentRole.ENGINEER: RoleConfig(model="", num_ctx=32768, temperature=0.3),
-        AgentRole.QA: RoleConfig(model="", num_ctx=16384, temperature=0.2),
+        AgentRole.QA: RoleConfig(model="", num_ctx=32768, temperature=0.2),
         AgentRole.REVIEW: RoleConfig(model="", num_ctx=32768, temperature=0.2),
     }
 
@@ -121,17 +136,28 @@ class OrchestratorConfig(BaseModel):
     recent_folders: list[str] = Field(default_factory=list)
     roles: dict[AgentRole, RoleConfig] = Field(default_factory=default_role_configs)
 
-    def reconcile_models(self, installed: list[str]) -> bool:
+    def context_reload_models(self) -> list[str]:
+        """Models shared by roles with different num_ctx, which Ollama must reload at every handoff."""
+        sizes: dict[str, set[int]] = {}
+        for rc in self.roles.values():
+            if rc.model:
+                sizes.setdefault(rc.model, set()).add(rc.num_ctx)
+        return [model for model, ctx in sizes.items() if len(ctx) > 1]
+
+    def reconcile_models(self, models: list[OllamaModelInfo]) -> bool:
         """Point roles at installed models, replacing unassigned or deleted ones.
 
+        The replacement is the first model that supports tool calling (never an embedding model).
         Call only with a list Ollama actually returned. An empty list changes nothing.
         Returns True if anything changed."""
-        if not installed:
+        if not models:
             return False
+        installed = [m.name for m in models]
+        default = next((m.name for m in models if m.supports_tools), installed[0])
         changed = False
         for rc in self.roles.values():
             if rc.model not in installed:
-                rc.model = installed[0]
+                rc.model = default
                 changed = True
         if self.fallback_model and self.fallback_model not in installed:
             self.fallback_model = ""  # Back to auto-pick
@@ -146,6 +172,12 @@ class OllamaModelInfo(BaseModel):
     quantization: str = ""
     family: str = ""
     context_length: Optional[int] = None
+    capabilities: list[str] = Field(default_factory=list)
+
+    @property
+    def supports_tools(self) -> bool:
+        """True unless Ollama says otherwise (older servers report no capabilities)."""
+        return not self.capabilities or "tools" in self.capabilities
 
     @property
     def size_gb(self) -> str:
@@ -219,6 +251,14 @@ class DesignPlan(BaseModel):
     cycle: int = 1
     plan_finalized: bool = False
 
+    @property
+    def is_ready(self) -> bool:
+        """Finalized by the Director (saves from before the flag count once any task has run)."""
+        return bool(self.tasks) and (
+            self.plan_finalized
+            or any(t.status != TaskStatus.PENDING or t.current_output for t in self.tasks)
+        )
+
 
 class TelemetrySnapshot(BaseModel):
     active_role: Optional[AgentRole] = None
@@ -230,7 +270,8 @@ class TelemetrySnapshot(BaseModel):
     tokens_per_sec: float = 0.0
     tps_history: list[float] = Field(default_factory=list)
     prompt_tokens: int = 0
-    completion_tokens: int = 0
+    completion_tokens: int = 0  # Whole role step
+    turn_completion_tokens: int = 0  # Current turn only (what sits in the context window)
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
     num_ctx: int = 16384
@@ -253,6 +294,7 @@ class FeedEntry(BaseModel):
     verdict: Optional[str] = None  # PASS, FAIL, APPROVED, REJECTED
     tokens_per_sec: float = 0.0
     tokens: int = 0
+    elapsed_sec: float = 0.0
     timestamp: str = Field(default_factory=utc_now_iso)
 
 
@@ -266,6 +308,8 @@ class RunState(BaseModel):
     active_task_id: Optional[str] = None
     active_task_index: int = -1
     plan: Optional[DesignPlan] = None
+    prior_plan: Optional[DesignPlan] = None  # Last finalized plan while the Director drafts a revision
+    guidance: list[str] = Field(default_factory=list)  # Everything the user injected during the run
     review_history: list[ReviewVerdict] = Field(default_factory=list)
     feed: list[FeedEntry] = Field(default_factory=list)
     telemetry: TelemetrySnapshot = Field(default_factory=TelemetrySnapshot)
@@ -275,3 +319,7 @@ class RunState(BaseModel):
     error_message: str = ""
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
+
+    @property
+    def approved(self) -> bool:
+        return bool(self.review_history) and self.review_history[-1].approved

@@ -57,7 +57,7 @@ TOOL_SEARCH_FILES: dict[str, Any] = {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Case-insensitive text or symbol to search for (e.g. 'AccountService' or 'ProjectionEngine').",
+                    "description": "Case-insensitive literal text (not a regex) to search for (e.g. 'AccountService' or 'ProjectionEngine').",
                 }
             },
             "required": ["query"],
@@ -112,6 +112,10 @@ TOOL_EDIT_FILE: dict[str, Any] = {
                 "replacement": {
                     "type": "string",
                     "description": "Exact replacement text.",
+                },
+                "replace_all": {
+                    "type": "boolean",
+                    "description": "Replace every occurrence. Default false: the target must then be unique in the file.",
                 },
             },
             "required": ["path", "target", "replacement"],

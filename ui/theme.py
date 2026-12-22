@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 STUDIO_CSS = """
+<!-- Loaded without blocking, so the studio opens instantly offline with system fonts -->
+<link rel="stylesheet" media="print" onload="this.media='all'"
+  href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap">
 <style>
-  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
-
   :root {
     --bg-canvas: #f8fafc;
     --bg-surface: #ffffff;

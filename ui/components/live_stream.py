@@ -6,8 +6,9 @@ import json
 import re
 
 from nicegui import ui
+from nicegui.events import ValueChangeEventArguments
 
-from orchestrator.models import ROLE_META, RunState, RunStatus
+from orchestrator.models import ROLE_META, FeedEntry, RunState, RunStatus
 
 CONSOLE_HOTKEYS_JS = """
 <script>
@@ -46,6 +47,7 @@ class LiveStreamPanel:
     def __init__(self) -> None:
         self._last_thinking = ""
         self._last_stream = ""
+        self._feed_items: dict[str, ui.expansion] = {}
         ui.add_head_html(CONSOLE_HOTKEYS_JS)
 
         with ui.column().classes("w-full gap-3"):
@@ -178,7 +180,10 @@ class LiveStreamPanel:
 
         # Live Output & Tool-Call stream
         if state.live_stream_text:
-            safe_text = html.escape(state.live_stream_text)
+            raw_text = state.live_stream_text
+            if len(raw_text) > 40_000:
+                raw_text = "... [earlier output hidden in live view — click Copy Output for all of it]\n\n" + raw_text[-40_000:]
+            safe_text = html.escape(raw_text)
             cursor = '<span class="stream-cursor"></span>' if is_running else ""
             self.stream_html.content = (
                 f'<pre style="white-space:pre-wrap;word-break:break-word;margin:0;'
@@ -213,51 +218,64 @@ class LiveStreamPanel:
     def update_full(self, state: RunState) -> None:
         self.update_stream_only(state)
         self.feed_count.text = f"{len(state.feed)} event(s)"
-        self.feed_container.clear()
 
-        if not state.feed:
-            return
+        # The feed is newest-first and append-only: add what is new, so open entries stay open
+        shown = state.feed[:30]
+        keep = {entry.id for entry in shown}
+        for entry_id in [i for i in self._feed_items if i not in keep]:
+            self._feed_items.pop(entry_id).delete()
+        for entry in reversed(shown):
+            if entry.id not in self._feed_items:
+                with self.feed_container:
+                    item = self._build_feed_item(entry)
+                item.move(target_index=0)
+                self._feed_items[entry.id] = item
 
-        with self.feed_container:
-            for entry in state.feed[:30]:
-                meta = ROLE_META[entry.role]
-                color = meta["color"]
-                verdict_html = ""
-                if entry.verdict:
-                    v_col = (
-                        "#10b981"
-                        if entry.verdict in ("PASS", "APPROVED")
-                        else ("#f97316" if entry.verdict == "FALLBACK" else "#f43f5e")
-                    )
-                    verdict_html = (
-                        f'<span style="font-size:0.68rem;font-weight:700;padding:2px 8px;border-radius:999px;'
-                        f'background:{v_col}22;color:{v_col};">{entry.verdict}</span>'
-                    )
+    def _build_feed_item(self, entry: FeedEntry) -> ui.expansion:
+        color = ROLE_META[entry.role]["color"]
+        verdict_html = ""
+        if entry.verdict:
+            v_col = {"PASS": "#10b981", "APPROVED": "#10b981", "FALLBACK": "#f97316"}.get(entry.verdict, "#f43f5e")
+            verdict_html = (
+                f'<span style="font-size:0.68rem;font-weight:700;padding:2px 8px;border-radius:999px;'
+                f'background:{v_col}22;color:{v_col};">{html.escape(entry.verdict)}</span>'
+            )
+        minutes, seconds = divmod(int(entry.elapsed_sec), 60)
+        duration = f" · {minutes}m {seconds:02d}s" if entry.elapsed_sec else ""
 
-                with ui.expansion().classes("w-full studio-card-elevated").props("dense") as exp:
-                    with exp.add_slot("header"):
+        with ui.expansion().classes("w-full studio-card-elevated").props("dense") as item:
+            with item.add_slot("header"):
+                ui.html(
+                    f"""
+                    <div style="display:flex;align-items:center;justify-content:space-between;width:100%;gap:10px;padding:2px 4px;">
+                      <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                        <span style="width:8px;height:8px;border-radius:999px;background:{color};flex-shrink:0;"></span>
+                        <span style="font-weight:600;font-size:0.8rem;color:var(--text-primary);">{html.escape(entry.title)}</span>
+                        {verdict_html}
+                      </div>
+                      <div style="font-family:'JetBrains Mono',monospace;font-size:0.72rem;color:var(--text-muted);white-space:nowrap;">
+                        {html.escape(entry.model)} · {entry.tokens:,} tok · {entry.tokens_per_sec:.1f} tok/s{duration}
+                      </div>
+                    </div>
+                    """,
+                    sanitize=False,
+                ).classes("w-full")
+            body = ui.column().classes("w-full p-3 gap-2")
+
+        def fill(e: ValueChangeEventArguments) -> None:
+            """Render the body on first open; most entries are never opened."""
+            if not e.value or body.default_slot.children:
+                return
+            with body:
+                ui.label(entry.summary).classes("text-xs text-studio-secondary whitespace-pre-wrap")
+                if entry.thinking:
+                    with ui.expansion("Thinking Trace", icon="psychology").classes("w-full text-xs").props("dense"):
                         ui.html(
-                            f"""
-                            <div style="display:flex;align-items:center;justify-content:space-between;width:100%;gap:10px;padding:2px 4px;">
-                              <div style="display:flex;align-items:center;gap:8px;min-width:0;">
-                                <span style="width:8px;height:8px;border-radius:999px;background:{color};flex-shrink:0;"></span>
-                                <span style="font-weight:600;font-size:0.8rem;color:var(--text-primary);">{html.escape(entry.title)}</span>
-                                {verdict_html}
-                              </div>
-                              <div style="font-family:'JetBrains Mono',monospace;font-size:0.72rem;color:var(--text-muted);white-space:nowrap;">
-                                {html.escape(entry.model)} · {entry.tokens:,} tok · {entry.tokens_per_sec:.1f} tok/s
-                              </div>
-                            </div>
-                            """,
+                            '<pre style="white-space:pre-wrap;font-size:0.75rem;color:var(--text-muted);margin:0;">'
+                            f"{html.escape(entry.thinking)}</pre>",
                             sanitize=False,
-                        ).classes("w-full")
-                    with ui.column().classes("w-full p-3 gap-2"):
-                        ui.label(entry.summary).classes("text-xs text-studio-secondary")
-                        if entry.thinking:
-                            with ui.expansion("Thinking Trace", icon="psychology").classes("w-full text-xs").props("dense"):
-                                ui.html(
-                                    f'<pre style="white-space:pre-wrap;font-size:0.75rem;color:var(--text-muted);margin:0;">'
-                                    f"{html.escape(entry.thinking)}</pre>",
-                                    sanitize=False,
-                                )
-                        ui.markdown(entry.content).classes("studio-markdown w-full")
+                        )
+                ui.markdown(entry.content).classes("studio-markdown w-full")
+
+        item.on_value_change(fill)
+        return item

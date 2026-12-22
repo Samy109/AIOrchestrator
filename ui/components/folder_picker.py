@@ -30,7 +30,9 @@ class FolderPickerDialog:
         config: OrchestratorConfig,
         workspace: WorkspaceManager,
         on_selected: Callable[[str], None],
+        is_locked: Callable[[], bool] = lambda: False,
     ) -> None:
+        self.is_locked = is_locked
         self.config = config
         self.workspace = workspace
         self.on_selected = on_selected
@@ -170,6 +172,9 @@ class FolderPickerDialog:
             ui.notify(str(exc), type="negative")
 
     def _confirm_selection(self) -> None:
+        if self.is_locked():
+            ui.notify("Stop the active run before switching folders; its agents are writing here.", type="warning")
+            return
         raw = (self.path_input.value or "").strip()
         target = Path(raw).expanduser() if raw else self.current_dir
         try:
@@ -190,8 +195,8 @@ class FolderPickerDialog:
                     [p for p in self.current_dir.iterdir() if p.is_dir() and not p.name.startswith(".")],
                     key=lambda p: p.name.lower(),
                 )
-            except PermissionError:
-                ui.label("Permission denied reading this directory.").classes("text-xs text-rose-400 p-2")
+            except OSError as exc:
+                ui.label(f"Cannot read this directory: {exc.strerror or exc}").classes("text-xs text-rose-400 p-2")
                 subdirs = []
 
             if not subdirs:

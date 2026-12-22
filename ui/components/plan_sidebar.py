@@ -1,9 +1,6 @@
 """Director's Design Plan & live Task Tracker sidebar."""
 from __future__ import annotations
 
-import html
-from typing import Optional
-
 from nicegui import ui
 
 from orchestrator.models import DesignTask, RunState, TaskStatus
@@ -15,6 +12,7 @@ STATUS_STYLES: dict[TaskStatus, tuple[str, str, str]] = {
     TaskStatus.QA_REVIEW: ("fact_check", "#f59e0b", "In QA"),
     TaskStatus.REVISING: ("autorenew", "#f97316", "Revising"),
     TaskStatus.PASSED: ("check_circle", "#10b981", "Passed"),
+    TaskStatus.UNVERIFIED: ("gpp_maybe", "#f97316", "Unverified"),
     TaskStatus.NEEDS_REVISION: ("warning", "#f43f5e", "Needs Replan"),
 }
 
@@ -23,6 +21,7 @@ class PlanSidebar:
     """Left panel displaying the Director's Design Plan and highlighting the active task."""
 
     def __init__(self) -> None:
+        self._signature: object = None
         self.inspect_dialog = ui.dialog()
         self.inspect_body = None
         with self.inspect_dialog, ui.card().classes("w-[820px] max-w-[95vw] max-h-[88vh] studio-card p-5"):
@@ -76,10 +75,20 @@ class PlanSidebar:
         self.inspect_dialog.open()
 
     def update(self, state: RunState) -> None:
+        plan = state.plan
+        signature = plan and (
+            id(plan), plan.title, plan.summary, plan.architecture, state.active_task_id,
+            tuple(
+                (id(t), t.status, t.qa_iteration, len(t.qa_history), len(t.current_files), t.title)
+                for t in plan.tasks
+            ),
+        )
+        if signature == self._signature and self.progress_label.text != "0 / 0":
+            return
+        self._signature = signature
         self.plan_header.clear()
         self.tasks_container.clear()
 
-        plan = state.plan
         if not plan:
             self.progress_label.text = "—"
             with self.tasks_container:

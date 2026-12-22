@@ -1,12 +1,13 @@
 """Main NiceGUI Studio Application for the AI Orchestrator."""
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
-from nicegui import app, ui
+from nicegui import app, run, ui
 
 from orchestrator.engine import OrchestratorEngine
-from orchestrator.models import RunStatus, TaskStatus
+from orchestrator.models import RunStatus
 from orchestrator.ollama_client import OllamaClient
 from orchestrator.storage import list_runs, load_config, load_run, save_config
 from orchestrator.workspace import WorkspaceManager
@@ -32,6 +33,14 @@ _workspace = WorkspaceManager(
 _engine = OrchestratorEngine(_config, _ollama, _workspace)
 
 
+@app.on_shutdown
+async def _shutdown() -> None:
+    """Checkpoint an active run as stopped, so it can be resumed after closing the window."""
+    _engine.stop()
+    await _engine.wait_stopped()
+    await _ollama.aclose()
+
+
 def _short_folder_label(path_str: str) -> str:
     if not path_str:
         return "Select / Create Project Folder"
@@ -51,6 +60,8 @@ async def studio_page() -> None:
         "stream": False,
         "full": False,
         "files": False,
+        "design": False,
+        "diffs": False,
     }
     pending_chimes: list[str] = []
 
@@ -67,7 +78,8 @@ async def studio_page() -> None:
                 pending_chimes.append(str(sound))
 
     _engine.subscribe(on_engine_event)
-    ui.context.client.on_disconnect(lambda: _engine.unsubscribe(on_engine_event))
+    # on_delete, not on_disconnect: a brief websocket drop (e.g. PC sleep) must not freeze the page forever
+    ui.context.client.on_delete(lambda: _engine.unsubscribe(on_engine_event))
 
     # ── Dialogs ──────────────────────────────────────────────────────────────
     def on_folder_selected(folder_path: str) -> None:
@@ -75,7 +87,9 @@ async def studio_page() -> None:
         folder_tooltip.text = folder_path or "Select or create a project folder"
         files_panel.refresh()
 
-    folder_dialog = FolderPickerDialog(_config, _workspace, on_selected=on_folder_selected)
+    folder_dialog = FolderPickerDialog(
+        _config, _workspace, on_selected=on_folder_selected, is_locked=lambda: _engine.is_running
+    )
 
     def on_config_saved() -> None:
         pipeline_header.update(_engine.state, _config)
@@ -92,18 +106,18 @@ async def studio_page() -> None:
             ui.button(icon="close", on_click=history_dialog.close).props("flat round dense")
         history_list = ui.column().classes("w-full gap-2 max-h-[380px] overflow-y-auto")
 
-    def open_history() -> None:
+    async def open_history() -> None:
+        runs = await run.io_bound(list_runs, 25)
         history_list.clear()
-        runs = list_runs(25)
         with history_list:
             if not runs:
                 ui.label("No saved runs yet.").classes("text-xs text-studio-muted p-4 text-center w-full")
             for r in runs:
-                def _load(rid=r["run_id"]):
+                async def _load(_=None, rid=r["run_id"], title=r["title"]) -> None:
                     if _engine.is_running:
                         ui.notify("Stop the active run first.", type="warning")
                         return
-                    loaded = load_run(rid)
+                    loaded = await run.io_bound(load_run, rid)
                     if loaded:
                         _engine.load_saved_run(loaded)
                         prompt_input.value = loaded.prompt
@@ -111,7 +125,9 @@ async def studio_page() -> None:
                             on_folder_selected(loaded.project_folder)
                         history_dialog.close()
                         refresh_all()
-                        ui.notify(f"Loaded run: {r['title']}", type="info")
+                        ui.notify(f"Loaded run: {title}", type="info")
+                    else:
+                        ui.notify("That run file could not be read.", type="negative")
 
                 with ui.card().classes(
                     "w-full studio-card-elevated p-3 cursor-pointer hover:opacity-90"
@@ -359,11 +375,33 @@ async def studio_page() -> None:
         telemetry_bar.update(_engine.state.telemetry)
         plan_sidebar.update(_engine.state)
         live_stream_panel.update_full(_engine.state)
-        design_preview_panel.update(_engine.state)
-        diff_panel.update(_engine.state)
+        flags["design"] = flags["diffs"] = True
         refresh_controls()
+        flush_hidden_tabs()
+
+    def flush_hidden_tabs() -> None:
+        """Expensive panels render only while their tab is open."""
+        if flags["design"] and tabs.value == "Assembled Design":
+            flags["design"] = False
+            design_preview_panel.update(_engine.state)
+        if flags["diffs"] and tabs.value == "Revision Diffs":
+            flags["diffs"] = False
+            diff_panel.update(_engine.state)
+        if flags["files"] and tabs.value == "Project Files":
+            flags["files"] = False
+            files_panel.refresh()
+
+    tabs.on_value_change(flush_hidden_tabs)
+    last_clock = 0.0
 
     def flush_ui_tick() -> None:
+        nonlocal last_clock
+        # Keep the clock moving while Ollama loads a model or processes a long prompt silently
+        if _engine.state.status == RunStatus.RUNNING and time.monotonic() - last_clock >= 1.0:
+            last_clock = time.monotonic()
+            _engine.sample_speed(0.0)
+            flags["stream"] = True
+
         if pending_chimes:
             for snd in list(pending_chimes):
                 trigger_chime(snd, _config.audio_enabled, _config.audio_volume)
@@ -379,26 +417,20 @@ async def studio_page() -> None:
             live_stream_panel.update_stream_only(_engine.state)
 
         if flags["files"]:
-            flags["files"] = False
-            files_panel.refresh()
+            flush_hidden_tabs()
 
-    ui.timer(0.08, flush_ui_tick)
+    ui.timer(0.1, flush_ui_tick)
 
     # Initial Ollama auto-discovery on page load
     async def init_ollama_check() -> None:
-        ok = await _ollama.check_health()
-        if ok:
-            try:
-                models = await _ollama.list_models(include_context=False)
-                ollama_badge.text = f"Ollama Online · {len(models)} model(s)"
-                ollama_badge.style("color: #10b981;")
-                # Replace unassigned or deleted models with the first installed one
-                if _config.reconcile_models([m.name for m in models]):
-                    save_config(_config)
-            except Exception:
-                ollama_badge.text = "Ollama Online"
-                ollama_badge.style("color: #10b981;")
-        else:
+        try:
+            models = await _ollama.list_models(include_context=False)
+            ollama_badge.text = f"Ollama Online · {len(models)} model(s)"
+            ollama_badge.style("color: #10b981;")
+            # Replace unassigned or deleted models with an installed, tool-capable one
+            if _config.reconcile_models(models):
+                save_config(_config)
+        except Exception:
             ollama_badge.text = "Ollama Offline (start Ollama)"
             ollama_badge.style("color: #f43f5e;")
         refresh_all()

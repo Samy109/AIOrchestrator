@@ -34,6 +34,8 @@ class DiffViewerPanel:
     def __init__(self) -> None:
         self._state: RunState = RunState()
         self.selected_task_id: str | None = None
+        self._signature: object = None
+        self._updating = False
 
         with ui.column().classes("w-full gap-3"):
             with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
@@ -54,18 +56,19 @@ class DiffViewerPanel:
             revised_tasks = [t for t in state.plan.tasks if len(t.revisions) >= 2]
 
         opts = {t.id: f"{t.id}: {t.title} ({len(t.revisions)} iters)" for t in revised_tasks}
-        self.task_select.options = opts
-        if opts:
-            if self.selected_task_id not in opts:
-                self.selected_task_id = next(iter(opts))
-            self.task_select.value = self.selected_task_id
-        else:
-            self.selected_task_id = None
-            self.task_select.value = None
-        self.task_select.update()
+        signature = (state.run_id, tuple((t.id, len(t.revisions), len(t.qa_history)) for t in revised_tasks))
+        if signature == self._signature:
+            return
+        self._signature = signature
+        wanted = self.selected_task_id if self.selected_task_id in opts else next(iter(opts), None)
+        self._updating = True  # Setting options and value fires on_change; render once below instead
+        self.task_select.set_options(opts, value=wanted)
+        self._updating = False
         self._render_selected()
 
     def _render_selected(self, _=None) -> None:
+        if self._updating:
+            return
         self.diff_body.clear()
         tid = self.task_select.value
         self.selected_task_id = tid

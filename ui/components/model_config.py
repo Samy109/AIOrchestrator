@@ -11,6 +11,7 @@ from orchestrator.models import (
     OllamaModelInfo,
     OrchestratorConfig,
     ROLE_META,
+    THINK_OPTIONS,
 )
 from orchestrator.ollama_client import OllamaClient
 from orchestrator.storage import save_config
@@ -46,6 +47,7 @@ class ModelConfigDialog:
         self._role_ctx_inputs: dict[AgentRole, ui.number] = {}
         self._role_temp_inputs: dict[AgentRole, ui.number] = {}
         self._role_keepalive_inputs: dict[AgentRole, ui.input] = {}
+        self._role_think_selects: dict[AgentRole, ui.select] = {}
         self._role_prompt_inputs: dict[AgentRole, ui.textarea] = {}
         self._role_max_ctx_labels: dict[AgentRole, ui.label] = {}
         self.volume_slider = None
@@ -168,15 +170,16 @@ class ModelConfigDialog:
 
     async def refresh_models(self) -> None:
         url = (self.url_input.value or "http://localhost:11434").strip()
-        self.ollama.set_base_url(url)
         self.status_label.text = "Connecting to Ollama..."
+        # Probe with a separate client: the shared one may be serving an active run, and Save applies the URL
+        probe = OllamaClient(url)
         try:
-            self.models = await self.ollama.list_models(include_context=True)
+            self.models = await probe.list_models(include_context=True)
             if self.models:
                 self.status_label.text = f"Connected · {len(self.models)} local model(s) found"
                 # Skip while previewing another host: Save applies that one
-                if url.rstrip("/") == self.config.ollama_url.rstrip("/"):
-                    if self.config.reconcile_models([m.name for m in self.models]):
+                if probe.base_url == self.ollama.base_url:
+                    if self.config.reconcile_models(self.models):
                         save_config(self.config)
                         self.on_saved()
             else:
@@ -184,13 +187,16 @@ class ModelConfigDialog:
         except Exception as exc:
             self.models = []
             self.status_label.text = f"Offline: {exc}"
+        finally:
+            await probe.aclose()
 
         self._render_roles()
 
     def _model_options(self) -> dict[str, str]:
         opts: dict[str, str] = {}
         for m in self.models:
-            opts[m.name] = f"{m.name}  ({m.badge})" if m.badge else m.name
+            label = f"{m.name}  ({m.badge})" if m.badge else m.name
+            opts[m.name] = label if m.supports_tools else f"{label}  ⚠ no tool calling"
         # Offline there is no installed list, so keep the configured models selectable
         if not self.models:
             for rc in self.config.roles.values():
@@ -221,6 +227,7 @@ class ModelConfigDialog:
         self._role_ctx_inputs.clear()
         self._role_temp_inputs.clear()
         self._role_keepalive_inputs.clear()
+        self._role_think_selects.clear()
         self._role_prompt_inputs.clear()
         self._role_max_ctx_labels.clear()
 
@@ -301,6 +308,17 @@ class ModelConfigDialog:
                         )
                         self._role_keepalive_inputs[role] = ka_inp
 
+                        self._role_think_selects[role] = (
+                            ui.select(
+                                options=THINK_OPTIONS,
+                                value=rc.think if rc.think in THINK_OPTIONS else "",
+                                label="Thinking",
+                            )
+                            .classes("w-36")
+                            .props("outlined dense")
+                            .tooltip("Reasoning is often most of a slow run. Lower it for faster turns.")
+                        )
+
                     # Per-role context preset pills
                     with ui.row().classes("w-full items-center gap-1 mt-2"):
                         ui.label("Ctx presets:").classes("text-[11px] text-studio-muted mr-1")
@@ -324,7 +342,8 @@ class ModelConfigDialog:
                         self._role_prompt_inputs[role] = prompt_inp
 
     def _save(self) -> None:
-        self.config.ollama_url = (self.url_input.value or "http://localhost:11434").strip()
+        self.ollama.set_base_url(self.url_input.value or "")
+        self.config.ollama_url = self.ollama.base_url
         self.config.max_qa_loops = max(1, int(self.max_qa_input.value or 5))
         self.config.max_macro_cycles = max(1, int(self.max_cycles_input.value or 3))
         if self.max_tool_failures_input is not None:
@@ -351,11 +370,20 @@ class ModelConfigDialog:
                 rc.temperature = float(tval) if tval is not None else 0.3
             if role in self._role_keepalive_inputs:
                 rc.keep_alive = str(self._role_keepalive_inputs[role].value or "10m")
+            if role in self._role_think_selects:
+                rc.think = str(self._role_think_selects[role].value or "")
             if role in self._role_prompt_inputs:
                 rc.system_prompt_override = str(self._role_prompt_inputs[role].value or "")
 
-        self.ollama.set_base_url(self.config.ollama_url)
         save_config(self.config)
         self.on_saved()
         self.dialog.close()
         ui.notify("Team configuration saved!", type="positive")
+        if shared := self.config.context_reload_models():
+            ui.notify(
+                f"{', '.join(shared)} has different context limits per role. Ollama reloads the model at every "
+                "handoff; matching limits are much faster.",
+                type="warning",
+                multi_line=True,
+                timeout=10_000,
+            )

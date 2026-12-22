@@ -15,8 +15,7 @@ class DesignPreviewPanel:
     """Renders the live-assembled full design document with export buttons."""
 
     def __init__(self) -> None:
-        self._last_markdown = ""
-        self._last_state_json = "{}"
+        self._state = RunState()
 
         with ui.column().classes("w-full gap-3"):
             with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
@@ -36,14 +35,11 @@ class DesignPreviewPanel:
                 self.md_view = ui.markdown("_No design generated yet._").classes("studio-markdown w-full")
 
     def update(self, state: RunState) -> None:
-        self._last_markdown = build_assembled_markdown(state)
-        self._last_state_json = state.model_dump_json(indent=2)
-        self.md_view.content = self._last_markdown
+        self._state = state
+        self.md_view.content = build_assembled_markdown(state)
 
     def _copy_md(self) -> None:
-        if not self._last_markdown:
-            return
-        ui.run_javascript(f"navigator.clipboard.writeText({json.dumps(self._last_markdown)});")
+        ui.run_javascript(f"navigator.clipboard.writeText({json.dumps(build_assembled_markdown(self._state))});")
         ui.notify("Copied assembled Markdown to clipboard!", type="positive")
 
     async def _save_file(self, content: str, default_name: str, file_types: tuple[str, ...]) -> None:
@@ -64,7 +60,9 @@ class DesignPreviewPanel:
         ui.download(content.encode("utf-8"), filename=default_name)
 
     async def _download_md(self) -> None:
-        await self._save_file(self._last_markdown, "DESIGN_OVERVIEW.md", ("Markdown (*.md)", "All files (*.*)"))
+        await self._save_file(build_assembled_markdown(self._state), "DESIGN_OVERVIEW.md", ("Markdown (*.md)", "All files (*.*)"))
 
     async def _download_json(self) -> None:
-        await self._save_file(self._last_state_json, "orchestrator_run.json", ("JSON (*.json)", "All files (*.*)"))
+        await self._save_file(
+            self._state.model_dump_json(indent=2), "orchestrator_run.json", ("JSON (*.json)", "All files (*.*)")
+        )

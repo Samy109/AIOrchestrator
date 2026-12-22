@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
@@ -18,6 +19,22 @@ class ToolsNotSupportedError(RuntimeError):
 
 class ToolCallStreamError(RuntimeError):
     """Raised when Ollama fails to parse a model's malformed tool-call arguments."""
+
+
+class OllamaTransientError(RuntimeError):
+    """A dropped connection, timeout or server-side failure that is worth retrying."""
+
+
+class OllamaOfflineError(OllamaTransientError):
+    """Nothing is listening at the configured Ollama URL."""
+
+
+class ThinkingNotSupportedError(RuntimeError):
+    """The model rejected the requested thinking setting."""
+
+
+class ModelUnavailableError(RuntimeError):
+    """The requested model is not installed."""
 
 
 class RepetitionLoopError(RuntimeError):
@@ -85,7 +102,9 @@ class StreamMetrics:
     tokens_per_sec: float = 0.0
     ttft_ms: float = 0.0
     load_duration_ms: float = 0.0
+    prompt_eval_ms: float = 0.0
     elapsed_sec: float = 0.0
+    truncated: bool = False  # Generation hit the context/output limit
 
 
 TokenCallback = Callable[[str, str, float, int, str], Awaitable[None] | None]
@@ -126,295 +145,301 @@ def _parse_tool_call_item(raw_tc: dict[str, Any]) -> ToolCall:
     )
 
 
+def _error_from(status: int, body: str, model: str) -> RuntimeError:
+    """Map an Ollama error to the exception that tells the agent loop how to react."""
+    low = body.lower()
+    if "does not support tools" in low:
+        return ToolsNotSupportedError(f"Model '{model}' does not support tool calling")
+    if "support thinking" in low or "think value" in low:
+        return ThinkingNotSupportedError(f"Model '{model}' rejected the thinking setting: {body[:200]}")
+    if _is_tool_parse_error(body):
+        return ToolCallStreamError(body[:400])
+    if status == 404 or ("model" in low and "not found" in low):
+        return ModelUnavailableError(f"Model '{model}' is not installed in Ollama: {body[:200]}")
+    message = f"Ollama error ({status}) for model '{model}': {body[:400]}"
+    return OllamaTransientError(message) if status >= 500 else RuntimeError(message)
+
+
+class _ThinkSplitter:
+    """Separates inline <think>...</think> from content, even when a tag is split across chunks."""
+
+    def __init__(self) -> None:
+        self._thinking = False
+        self._held = ""
+
+    def feed(self, text: str) -> tuple[str, str]:
+        content, thinking = "", ""
+        text = self._held + text
+        self._held = ""
+        while text:
+            tag = "</think>" if self._thinking else "<think>"
+            before, found, after = text.partition(tag)
+            if not found:
+                hold = next((n for n in range(len(tag) - 1, 0, -1) if text.endswith(tag[:n])), 0)
+                before = text[: len(text) - hold]
+                self._held = text[len(text) - hold :]
+            if self._thinking:
+                thinking += before
+            else:
+                content += before
+            if not found:
+                break
+            self._thinking = not self._thinking
+            text = after
+        return content, thinking
+
+    def flush(self) -> tuple[str, str]:
+        held, self._held = self._held, ""
+        return ("", held) if self._thinking else (held, "")
+
+
+def _keep_alive_value(raw: str) -> str | int:
+    """Ollama needs bare numbers (0, -1, 300) as JSON numbers; durations like '10m' stay strings."""
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return raw.strip() or "10m"
+
+
+def _same_model(a: str, b: str) -> bool:
+    return a == b or a.removesuffix(":latest") == b.removesuffix(":latest")
+
+
 class OllamaClient:
-    """Async client for local Ollama REST API with real-time token streaming & tool calling."""
+    """Async client for the Ollama REST API, reusing one connection pool per event loop."""
 
     def __init__(self, base_url: str = "http://localhost:11434") -> None:
-        self.base_url = base_url.rstrip("/")
-        self._ctx_cache: dict[str, Optional[int]] = {}
+        self.base_url = ""
+        self._ctx_cache: dict[str, int] = {}
+        self._http: Optional[httpx.AsyncClient] = None
+        self._http_loop: Optional[asyncio.AbstractEventLoop] = None
+        self.set_base_url(base_url)
 
     def set_base_url(self, base_url: str) -> None:
-        url = base_url.rstrip("/")
+        url = base_url.strip().rstrip("/") or "http://localhost:11434"
+        if "://" not in url:
+            url = f"http://{url}"
         if url != self.base_url:
             self.base_url = url
             self._ctx_cache.clear()
 
-    async def check_health(self) -> bool:
-        try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                resp = await client.get(f"{self.base_url}/api/tags")
-                return resp.status_code == 200
-        except Exception:
-            return False
+    def _client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._http is None or self._http.is_closed or self._http_loop is not loop:
+            self._http = httpx.AsyncClient(timeout=8.0)
+            self._http_loop = loop
+        return self._http
 
-    async def fetch_model_context_length(self, model_name: str) -> Optional[int]:
+    async def aclose(self) -> None:
+        if self._http is not None and self._http_loop is asyncio.get_running_loop():
+            await self._http.aclose()
+        self._http = None
+
+    async def _fetch_context_length(self, model_name: str) -> Optional[int]:
         if model_name in self._ctx_cache:
             return self._ctx_cache[model_name]
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                resp = await client.post(
-                    f"{self.base_url}/api/show",
-                    json={"name": model_name},
-                )
-                if resp.status_code != 200:
-                    return None
-                data = resp.json()
-                model_info = data.get("model_info", {}) or {}
-                for k, v in model_info.items():
-                    if k.endswith(".context_length") and isinstance(v, int):
-                        self._ctx_cache[model_name] = v
-                        return v
-        except Exception:
-            pass
-        self._ctx_cache[model_name] = None
+            resp = await self._client().post(f"{self.base_url}/api/show", json={"model": model_name})
+            resp.raise_for_status()
+            info = resp.json().get("model_info") or {}
+        except (httpx.HTTPError, ValueError):
+            return None  # Not cached: the next refresh may succeed
+        for key, value in info.items():
+            if key.endswith(".context_length") and isinstance(value, int):
+                self._ctx_cache[model_name] = value
+                return value
         return None
 
     async def list_models(self, include_context: bool = True) -> list[OllamaModelInfo]:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            resp = await client.get(f"{self.base_url}/api/tags")
-            resp.raise_for_status()
-            raw_models = resp.json().get("models", [])
-
+        resp = await self._client().get(f"{self.base_url}/api/tags")
+        resp.raise_for_status()
         models: list[OllamaModelInfo] = []
-        for m in raw_models:
-            details = m.get("details", {}) or {}
+        for m in resp.json().get("models") or []:
+            details = m.get("details") or {}
+            ctx = details.get("context_length")
             models.append(
                 OllamaModelInfo(
-                    name=m.get("name", ""),
-                    size_bytes=int(m.get("size", 0) or 0),
-                    parameter_size=str(details.get("parameter_size", "") or ""),
-                    quantization=str(details.get("quantization_level", "") or ""),
-                    family=str(details.get("family", "") or ""),
+                    name=m.get("name") or "",
+                    size_bytes=int(m.get("size") or 0),
+                    parameter_size=str(details.get("parameter_size") or ""),
+                    quantization=str(details.get("quantization_level") or ""),
+                    family=str(details.get("family") or ""),
+                    context_length=ctx if isinstance(ctx, int) and ctx > 0 else None,
+                    capabilities=[str(c) for c in m.get("capabilities") or []],
                 )
             )
-
-        if include_context and models:
-            ctx_results = await asyncio.gather(
-                *(self.fetch_model_context_length(m.name) for m in models),
-                return_exceptions=True,
-            )
-            for m, ctx in zip(models, ctx_results):
-                if isinstance(ctx, int):
-                    m.context_length = ctx
-
-        return sorted(models, key=lambda x: x.name.lower())
+        if include_context:
+            # Older servers omit context_length from /api/tags
+            unknown = [m for m in models if m.context_length is None]
+            for m, ctx in zip(unknown, await asyncio.gather(*(self._fetch_context_length(m.name) for m in unknown))):
+                m.context_length = ctx
+        return sorted((m for m in models if m.name), key=lambda m: m.name.lower())
 
     async def list_running_models(self) -> list[str]:
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                resp = await client.get(f"{self.base_url}/api/ps")
-                if resp.status_code == 200:
-                    return [m.get("name", "") for m in resp.json().get("models", [])]
-        except Exception:
-            pass
-        return []
+            resp = await self._client().get(f"{self.base_url}/api/ps", timeout=3.0)
+            resp.raise_for_status()
+            return [m["name"] for m in resp.json().get("models") or [] if m.get("name")]
+        except (httpx.HTTPError, ValueError):
+            return []
 
     async def unload_other_models(self, keep_model: str) -> list[str]:
-        """Unload any other models currently resident in VRAM/RAM before loading keep_model."""
-        running = await self.list_running_models()
+        """Unload every other resident model and wait for its VRAM to be released."""
         unloaded: list[str] = []
-        to_unload = [m for m in running if m and m != keep_model]
-        if not to_unload:
-            return unloaded
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            for m in to_unload:
-                try:
-                    await client.post(
-                        f"{self.base_url}/api/generate",
-                        json={"model": m, "keep_alive": 0, "prompt": ""},
-                    )
-                    unloaded.append(m)
-                except Exception:
-                    continue
-        if unloaded:
-            await asyncio.sleep(0.4)
+        for name in await self.list_running_models():
+            if _same_model(name, keep_model):
+                continue
+            try:
+                await self._client().post(
+                    f"{self.base_url}/api/generate", json={"model": name, "keep_alive": 0}, timeout=15.0
+                )
+                unloaded.append(name)
+            except httpx.HTTPError:
+                continue
+        for _ in range(25 if unloaded else 0):
+            if not set(unloaded) & set(await self.list_running_models()):
+                break
+            await asyncio.sleep(0.2)
         return unloaded
 
     async def stream_chat(
         self,
         model: str,
-        system_prompt: str = "",
-        user_prompt: str = "",
+        messages: list[dict[str, Any]],
         *,
-        messages: Optional[list[dict[str, Any]]] = None,
         tools: Optional[list[dict[str, Any]]] = None,
         num_ctx: int = 16384,
         temperature: float = 0.35,
         keep_alive: str = "10m",
+        think: str = "",
         on_token: Optional[TokenCallback] = None,
         cancel_event: Optional[asyncio.Event] = None,
     ) -> StreamMetrics:
         """Stream a chat completion (with optional native tool calling) from Ollama."""
-        chat_messages = (
-            messages
-            if messages is not None
-            else [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ]
-        )
-
         payload: dict[str, Any] = {
             "model": model,
-            "messages": chat_messages,
+            "messages": messages,
             "stream": True,
-            "keep_alive": keep_alive,
+            "keep_alive": _keep_alive_value(keep_alive),
             "options": {
                 "num_ctx": int(num_ctx),
                 "temperature": float(temperature),
                 "repeat_penalty": 1.05,
                 "repeat_last_n": 256,
+                "num_predict": int(num_ctx),  # Backstop against endless generation
             },
         }
         if tools:
             payload["tools"] = tools
+        if think:
+            payload["think"] = False if think == "off" else think
 
         metrics = StreamMetrics()
         start_time = time.perf_counter()
         first_token_time: Optional[float] = None
         token_chunks = 0
-        recent_ticks: list[tuple[float, int]] = []
+        next_loop_check = 40
+        live_tps = 0.0
+        finished = False
+        recent_ticks: deque[tuple[float, int]] = deque()
         content_parts: list[str] = []
         thinking_parts: list[str] = []
-        collected_tool_calls: list[ToolCall] = []
-        in_think_tag = False
+        splitter = _ThinkSplitter()
 
-        if on_token:
-            res = on_token("", "", 0.0, 0, "loading_model")
-            if asyncio.iscoroutine(res):
-                await res
+        async def notify(content: str, thinking: str, phase: str) -> None:
+            if on_token:
+                res = on_token(content, thinking, live_tps, token_chunks, phase)
+                if asyncio.iscoroutine(res):
+                    await res
 
-        timeout = httpx.Timeout(connect=10.0, read=600.0, write=30.0, pool=10.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            async with client.stream(
-                "POST", f"{self.base_url}/api/chat", json=payload
+        await notify("", "", "loading_model")
+        timeout = httpx.Timeout(connect=10.0, read=900.0, write=60.0, pool=10.0)
+        try:
+            async with self._client().stream(
+                "POST", f"{self.base_url}/api/chat", json=payload, timeout=timeout
             ) as resp:
                 if resp.status_code != 200:
-                    body_text = (await resp.aread()).decode("utf-8", errors="replace")
-                    if "does not support tools" in body_text.lower():
-                        raise ToolsNotSupportedError(
-                            f"Model '{model}' does not support tool calling: {body_text[:250]}"
-                        )
-                    if _is_tool_parse_error(body_text):
-                        raise ToolCallStreamError(body_text[:300])
-                    raise RuntimeError(
-                        f"Ollama error ({resp.status_code}) for model '{model}': {body_text[:400]}"
-                    )
+                    body = (await resp.aread()).decode("utf-8", errors="replace")
+                    raise _error_from(resp.status_code, body, model)
 
                 async for line in resp.aiter_lines():
                     if cancel_event and cancel_event.is_set():
                         raise asyncio.CancelledError("Run stopped by user")
-                    if not line:
-                        continue
                     try:
-                        chunk = json.loads(line)
+                        chunk = json.loads(line) if line else {}
                     except json.JSONDecodeError:
                         continue
-
                     if chunk.get("error"):
-                        err_msg = str(chunk["error"])
-                        if "does not support tools" in err_msg.lower():
-                            raise ToolsNotSupportedError(err_msg)
-                        if _is_tool_parse_error(err_msg):
-                            raise ToolCallStreamError(err_msg)
-                        raise RuntimeError(f"Ollama stream error: {err_msg}")
+                        raise _error_from(500, str(chunk["error"]), model)
 
                     msg = chunk.get("message") or {}
-                    raw_content = msg.get("content") or ""
-                    raw_thinking = msg.get("thinking") or ""
-                    raw_tcs = msg.get("tool_calls") or []
+                    content, inline_thinking = splitter.feed(msg.get("content") or "")
+                    thinking = (msg.get("thinking") or "") + inline_thinking
+                    if chunk.get("done"):
+                        tail_content, tail_thinking = splitter.flush()
+                        content += tail_content
+                        thinking += tail_thinking
+                    raw_calls = [tc for tc in msg.get("tool_calls") or [] if isinstance(tc, dict)]
 
-                    delta_content = ""
-                    delta_thinking = raw_thinking
+                    if content or thinking or raw_calls:
+                        now = time.perf_counter()
+                        if first_token_time is None:
+                            first_token_time = now
+                            metrics.ttft_ms = (now - start_time) * 1000.0
+                        if content:
+                            content_parts.append(content)
+                        if thinking:
+                            thinking_parts.append(thinking)
+                        metrics.tool_calls.extend(_parse_tool_call_item(tc) for tc in raw_calls)
+                        token_chunks += bool(content) + bool(thinking) + len(raw_calls)
 
-                    if raw_content:
-                        text = raw_content
-                        while text:
-                            if not in_think_tag:
-                                idx = text.find("<think>")
-                                if idx == -1:
-                                    delta_content += text
-                                    text = ""
-                                else:
-                                    delta_content += text[:idx]
-                                    in_think_tag = True
-                                    text = text[idx + len("<think>"):]
-                            else:
-                                idx = text.find("</think>")
-                                if idx == -1:
-                                    delta_thinking += text
-                                    text = ""
-                                else:
-                                    delta_thinking += text[:idx]
-                                    in_think_tag = False
-                                    text = text[idx + len("</think>"):]
+                        if token_chunks >= next_loop_check:
+                            next_loop_check = token_chunks + 40
+                            parts, kind = (thinking_parts, "thinking") if thinking else (content_parts, "output")
+                            if _detect_repetition_loop(_tail_text(parts, 2_800)):
+                                raise RepetitionLoopError(f"Model '{model}' entered a verbatim {kind} repetition loop.")
 
-                    now = time.perf_counter()
-                    if (delta_content or delta_thinking or raw_tcs) and first_token_time is None:
-                        first_token_time = now
-                        metrics.ttft_ms = (first_token_time - start_time) * 1000.0
-
-                    if delta_content:
-                        content_parts.append(delta_content)
-                        token_chunks += 1
-                    if delta_thinking:
-                        thinking_parts.append(delta_thinking)
-                        token_chunks += 1
-                    if raw_tcs:
-                        for raw_tc in raw_tcs:
-                            if isinstance(raw_tc, dict):
-                                collected_tool_calls.append(_parse_tool_call_item(raw_tc))
-                        token_chunks += len(raw_tcs)
-
-                    # Detect runaway verbatim repetition loops every 40 chunks
-                    if token_chunks > 0 and token_chunks % 40 == 0:
-                        if delta_thinking and _detect_repetition_loop("".join(thinking_parts)):
-                            raise RepetitionLoopError(
-                                f"Model '{model}' entered a verbatim thinking repetition loop."
-                            )
-                        if delta_content and _detect_repetition_loop("".join(content_parts)):
-                            raise RepetitionLoopError(
-                                f"Model '{model}' entered a verbatim output repetition loop."
-                            )
-
-                    # Rolling 1.5s window tok/s so speed stays accurate and responsive
-                    if delta_content or delta_thinking or raw_tcs:
+                        # Rolling 1.5s window keeps the readout accurate and responsive
                         recent_ticks.append((now, token_chunks))
-                        cutoff = now - 1.5
-                        while len(recent_ticks) > 2 and recent_ticks[0][0] < cutoff:
-                            recent_ticks.pop(0)
-                    if len(recent_ticks) >= 2 and (recent_ticks[-1][0] - recent_ticks[0][0]) > 0.05:
-                        live_tps = (recent_ticks[-1][1] - recent_ticks[0][1]) / (
-                            recent_ticks[-1][0] - recent_ticks[0][0]
+                        while len(recent_ticks) > 2 and recent_ticks[0][0] < now - 1.5:
+                            recent_ticks.popleft()
+                        span = now - recent_ticks[0][0]
+                        if span > 0.05:
+                            live_tps = (token_chunks - recent_ticks[0][1]) / span
+                        await notify(
+                            content,
+                            thinking,
+                            "calling_tool" if raw_calls else ("thinking" if thinking and not content else "generating"),
                         )
-                    else:
-                        gen_elapsed = max((now - (first_token_time or now)), 0.001)
-                        live_tps = token_chunks / gen_elapsed if first_token_time else 0.0
-                    phase = (
-                        "calling_tool"
-                        if raw_tcs
-                        else ("thinking" if (delta_thinking and not delta_content) else "generating")
-                    )
-
-                    if (delta_content or delta_thinking or raw_tcs) and on_token:
-                        res = on_token(delta_content, delta_thinking, live_tps, token_chunks, phase)
-                        if asyncio.iscoroutine(res):
-                            await res
 
                     if chunk.get("done"):
-                        metrics.prompt_tokens = int(chunk.get("prompt_eval_count", 0) or 0)
-                        metrics.completion_tokens = int(chunk.get("eval_count", token_chunks) or token_chunks)
-                        eval_ns = int(chunk.get("eval_duration", 0) or 0)
-                        load_ns = int(chunk.get("load_duration", 0) or 0)
-                        metrics.load_duration_ms = load_ns / 1_000_000.0
-                        if eval_ns > 0 and metrics.completion_tokens > 0:
-                            metrics.tokens_per_sec = metrics.completion_tokens / (eval_ns / 1_000_000_000.0)
-                        else:
-                            metrics.tokens_per_sec = live_tps
+                        finished = True
+                        metrics.truncated = chunk.get("done_reason") == "length"
+                        metrics.prompt_tokens = int(chunk.get("prompt_eval_count") or 0)
+                        metrics.completion_tokens = int(chunk.get("eval_count") or token_chunks)
+                        metrics.load_duration_ms = int(chunk.get("load_duration") or 0) / 1e6
+                        metrics.prompt_eval_ms = int(chunk.get("prompt_eval_duration") or 0) / 1e6
+                        eval_ns = int(chunk.get("eval_duration") or 0)
+                        metrics.tokens_per_sec = metrics.completion_tokens / (eval_ns / 1e9) if eval_ns else live_tps
                         break
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            raise OllamaOfflineError(f"Cannot reach Ollama at {self.base_url}. Is it running?") from exc
+        except httpx.TransportError as exc:
+            raise OllamaTransientError(f"Connection to Ollama failed ({type(exc).__name__}): {exc}") from exc
 
+        if not finished:
+            raise OllamaTransientError("Ollama closed the stream before the response was complete.")
         metrics.content = "".join(content_parts)
         metrics.thinking = "".join(thinking_parts)
-        metrics.tool_calls = collected_tool_calls
         metrics.elapsed_sec = time.perf_counter() - start_time
         return metrics
+
+
+def _tail_text(parts: list[str], limit: int) -> str:
+    """Join only as many trailing parts as needed, keeping long streams linear."""
+    size = 0
+    start = len(parts)
+    while start > 0 and size < limit:
+        start -= 1
+        size += len(parts[start])
+    return "".join(parts[start:])

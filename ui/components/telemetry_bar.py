@@ -1,6 +1,8 @@
 """Real-time telemetry HUD with tok/s readout, SVG sparkline, context usage, and TTFT."""
 from __future__ import annotations
 
+import html
+
 from nicegui import ui
 
 from orchestrator.models import ROLE_META, TelemetrySnapshot
@@ -58,7 +60,7 @@ class TelemetryBar:
         if t.tool_strikes > 0 and t.phase not in ("idle", "completed", "error"):
             phase_label = f"{phase_label} (Tool Strike {t.tool_strikes})"
 
-        ctx_used = t.prompt_tokens + t.completion_tokens
+        ctx_used = t.prompt_tokens + t.turn_completion_tokens
         ctx_limit = max(t.num_ctx, 1)
         ctx_pct = min(100.0, (ctx_used / ctx_limit) * 100.0)
         ctx_bar_color = "#10b981" if ctx_pct < 70 else ("#f59e0b" if ctx_pct < 90 else "#f43f5e")
@@ -115,7 +117,7 @@ class TelemetryBar:
           <div style="display:inline-flex;align-items:center;gap:7px;padding:4px 11px;border-radius:999px;
                       background:{phase_color}1c;border:1px solid {phase_color}44;">
             <span style="width:7px;height:7px;border-radius:999px;background:{phase_color};"></span>
-            <span style="font-size:0.75rem;font-weight:600;color:{phase_color};">{phase_label}</span>
+            <span style="font-size:0.75rem;font-weight:600;color:{phase_color};">{html.escape(phase_label)}</span>
           </div>
         </div>
         """
