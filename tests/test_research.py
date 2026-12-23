@@ -189,6 +189,14 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(LookupFailed, "'org.demo.chart:chart' does"):
             await r.package("maven", "org.demo:chart")
 
+    async def test_older_major_versions_stay_visible(self):
+        names = [f"25.0.{n}" for n in range(4)] + [f"26.0.{n}" for n in range(4)] + [f"27.0.{n}" for n in range(6)] + ["28-ea+1"]
+        xml = "".join(f"<version>{v}</version>" for v in names)
+        out = await self.make(handler=lambda _: httpx.Response(200, text=xml)).package("maven", "org.demo:ui")
+        self.assertIn("latest stable version is 27.0.5", out)
+        self.assertIn("Newest of older major versions: 26.0.3, 25.0.3", out)
+        self.assertNotIn("28", out)
+
     async def test_registry_names_and_redirects(self):
         moved = lambda _: httpx.Response(302, headers={"location": "https://bad.example.com"})  # noqa: E731
         for registry, name in (("npm", "../../x"), ("maven", "a/../b:c"), ("pypi", "x?y=1"), ("other", "x"), ("npm", "react")):

@@ -166,7 +166,11 @@ TOOL_SET_PLAN_OVERVIEW: dict[str, Any] = {
                 },
                 "architecture": {
                     "type": "string",
-                    "description": "Package/module layout, shared data models, database schema, interfaces, and conventions.",
+                    "description": (
+                        "For software, start with LIBRARIES: one line per major part, including the visual theme of any "
+                        "interface, naming the library and version or 'own code', and why. Then package/module layout, "
+                        "shared data models, database schema, interfaces, and conventions."
+                    ),
                 },
             },
             "required": ["title", "summary", "architecture"],
@@ -333,7 +337,7 @@ TOOL_LOOKUP_PACKAGE: dict[str, Any] = {
             "type": "object",
             "properties": {
                 "registry": {"type": "string", "enum": ["maven", "npm", "pypi"]},
-                "name": {"type": "string", "description": "Exact name, e.g. 'org.apache.poi:poi-ooxml', 'react' or 'httpx'."},
+                "name": {"type": "string", "description": "Exact name: 'group:artifact' for maven, 'name' or '@scope/name' for npm, 'name' for pypi."},
             },
             "required": ["registry", "name"],
         },

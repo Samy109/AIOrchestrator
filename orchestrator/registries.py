@@ -66,10 +66,17 @@ def _summary(name: str, versions: list[str], first: Optional[datetime], updated:
     if not versions:
         raise LookupFailed(f"'{name}' has no usable versions.")
     stable = [v for v in versions if not _PRERELEASE_RE.search(v)]
-    recent = (stable or versions)[-6:][::-1]
+    usable = (stable or versions)[::-1]
+    recent = usable[:4]
+    majors: dict[int, str] = {}  # Newest release of each, so a runtime or framework can be matched
+    for v in usable:
+        majors.setdefault((_version_key(v) or (0,))[0], v)
+    older = [v for v in majors.values() if v not in recent][:8]
     lines = [f"{name}: latest {'stable version' if stable else 'version (pre-release only)'} is {recent[0]}"]
     if len(recent) > 1:
         lines.append(f"Earlier: {', '.join(recent[1:])}")
+    if older:
+        lines.append(f"Newest of older major versions: {', '.join(older)}")
     if updated:
         lines.append(f"Last updated: {updated:%Y-%m-%d}")
     if first:
@@ -91,7 +98,7 @@ def _maven_base(group: str, artifact: str) -> str:
 async def _maven(http: httpx.AsyncClient, name: str) -> str:
     parts = name.split(":")
     if len(name) > 200 or len(parts) not in (2, 3) or not all(re.fullmatch(r"[\w-]+(?:\.[\w-]+)*", p, re.ASCII) for p in parts):
-        raise LookupFailed(f"'{name[:80]}' is not a Maven name. Write it as group:artifact, e.g. 'org.junit.jupiter:junit-jupiter'.")
+        raise LookupFailed(f"'{name[:80]}' is not a Maven name. Write it as group:artifact.")
     if len(parts) == 3 and _VERSION_RE.fullmatch(parts[2]):
         parts.pop()  # group:artifact:version
     if len(parts) == 3:  # A group split in two, e.g. org.knowm:xchart:xchart
@@ -122,7 +129,7 @@ async def _maven(http: httpx.AsyncClient, name: str) -> str:
 
 async def _npm(http: httpx.AsyncClient, name: str) -> str:
     if not re.fullmatch(r"(?:@[a-z0-9][a-z0-9._-]{0,100}/)?[a-z0-9][a-z0-9._-]{0,120}", name):
-        raise LookupFailed("npm names look like 'react' or '@types/node'.")
+        raise LookupFailed("npm names look like 'name' or '@scope/name'.")
     data = _json(await _get(http, f"https://registry.npmjs.org/{quote(name, safe='@')}", name))
     times = data.get("time") or {}
     versions = sorted((v for v in data.get("versions") or {} if _VERSION_RE.fullmatch(v)), key=_version_key)
@@ -134,7 +141,7 @@ async def _npm(http: httpx.AsyncClient, name: str) -> str:
 
 async def _pypi(http: httpx.AsyncClient, name: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}", name):
-        raise LookupFailed("PyPI names look like 'httpx'.")
+        raise LookupFailed("PyPI names have only letters, digits, '-', '_' and '.'.")
     data = _json(await _get(http, f"https://pypi.org/pypi/{re.sub(r'[-_.]+', '-', name).lower()}/json", name))
     releases = {
         v: files

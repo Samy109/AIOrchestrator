@@ -123,7 +123,7 @@ class Researcher:
     def _question(raw: str) -> str:
         question = " ".join(clean_text(raw).split())
         if len(question) < 4:
-            raise LookupFailed("Ask a specific question, e.g. 'How do I freeze the header row in Apache POI?'")
+            raise LookupFailed("Ask a specific question, e.g. 'How do I sort a list by two fields in Python?'")
         if problem := question_problem(question):
             raise LookupFailed(problem)
         return question

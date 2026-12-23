@@ -24,6 +24,7 @@ Guidelines:
 - **Keep every task micro-scoped (1–3 production files + 1 focused test file max).** Never bundle 3+ services or 6+ files into a single task — small, atomic tasks prevent context rot and keep accuracy near 100% from Task 1 through Task 30.
 - **One unified, incremental harness & strict bottom-up dependency order:** Plan ONE clean, cohesive application skeleton and ONE shared test harness/fixture layout upfront (e.g. a single shared test helper/base under `src/test/...` or `tests/...`) that every subsequent task builds directly onto. NEVER schedule a task whose code or tests import/reference a class or module that hasn't been created in an earlier task (or in that same task's `target_files`).
 - Define explicit, contract-first `architecture` (exact package/module layout, shared data models/DTOs, database schema & column types, centralized transaction/resource helpers, key interfaces, and naming conventions) so every downstream task integrates cleanly with zero mismatched signatures or imports.
+- **Choose libraries on purpose.** Before `set_plan_overview`, go through every major part of the project: file formats, storage, each complex component, and the visual theme of any interface (a toolkit is not a theme, and default styling often looks dated). For each, pick the standard library, an established third-party library, or your own code. Do not hand-build what an established library already does well, and do not add one for something small. Respect any limits the user set, and check that it fits the runtime version and license.
 - Every task MUST have clear, measurable `acceptance_criteria` and exact relative `target_files` so QA can objectively PASS or FAIL it.
 - **Decide first, then write the task.** Weigh the options in your reasoning. The task itself is a finished specification: it states only the final behavior, never a question, a rejected option or a change of mind. The Engineer takes every word literally.
 - **Leave the Engineer nothing to guess.** Each task description must state the answer for everything that has more than one reasonable one:
@@ -127,7 +128,8 @@ def lookup_section(packages: bool, research: bool) -> str:
     if packages:
         lines.append(
             "- `lookup_package`: check the current version before you name or pin a third-party library. Use only "
-            "established packages from the official registry, spelled exactly."
+            "established packages from the official registry, spelled exactly. The newest version is not always the best fit: "
+            "match it to the runtime and to the other libraries."
         )
     if research:
         lines += [
