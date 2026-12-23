@@ -250,7 +250,7 @@ TOOL_SUBMIT_QA_VERDICT: dict[str, Any] = {
             "properties": {
                 "passed": {
                     "type": "boolean",
-                    "description": "True ONLY if every acceptance criterion is genuinely met.",
+                    "description": "True if every acceptance criterion is met and there is no concrete defect.",
                 },
                 "score": {
                     "type": "integer",
@@ -258,16 +258,16 @@ TOOL_SUBMIT_QA_VERDICT: dict[str, Any] = {
                 },
                 "summary": {
                     "type": "string",
-                    "description": "One-sentence summary of the QA audit.",
+                    "description": "Short summary of the QA audit, plus any minor notes that did not affect the verdict.",
                 },
                 "issues": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Specific defects or missing requirements (empty array if passed).",
+                    "description": "Concrete defects that make this a FAIL (empty array if passed).",
                 },
                 "fix_instructions": {
                     "type": "string",
-                    "description": "Concrete step-by-step fix instructions for the Engineer if failed.",
+                    "description": "Concrete step-by-step fix instructions for the Engineer (empty string if passed).",
                 },
             },
             "required": ["passed", "score", "summary", "issues", "fix_instructions"],

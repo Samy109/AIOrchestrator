@@ -45,6 +45,7 @@ python -m venv .venv
 - **Give roles that share a model the same context limit.** Ollama reloads a model whenever `num_ctx` changes, so a mismatch means a full reload at every Engineer ↔ QA handoff. The app warns you when this happens.
 - **Size the context to what you need.** A larger `num_ctx` takes VRAM away from the model itself, and whatever no longer fits runs from much slower system RAM. `ollama ps` shows the split.
 - **Check where the time goes.** Each entry in the Handoff Timeline reports its turns, model time, prompt processing and model loading.
+- **Keep NVIDIA clocks up when a model does not fit in VRAM.** While part of a model runs on the CPU, the driver sees a mostly idle GPU and cuts its clocks. On two RTX 4070 Ti SUPERs, a 95B model sank to 12 tok/s within 35 seconds of each reply; with clocks locked it held 40. `GPU_Full_Speed.bat` locks the clocks near their stock maximum (it asks for admin rights) and can restore the defaults; a restart also restores them. Expect higher idle power while it is on.
 - **Lower Thinking for routine roles** in *Models & Context* if you accept less reasoning there. The default leaves it to the model.
 
 ## Safety
