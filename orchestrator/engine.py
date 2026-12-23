@@ -18,6 +18,7 @@ from .models import (
     DesignTask,
     FeedEntry,
     FileArtifact,
+    LookupRecord,
     OrchestratorConfig,
     QAVerdict,
     ReviewVerdict,
@@ -38,6 +39,9 @@ from .prompts import (
     build_qa_prompt,
     build_review_prompt,
 )
+from .reference import ReferenceLibrary
+from .research import Reader, Researcher
+from .secret_store import load_key
 from .storage import save_run
 from .workspace import WorkspaceManager
 
@@ -159,6 +163,9 @@ def build_assembled_markdown(state: RunState, with_code: bool = True) -> str:
         verdict = "APPROVED" if rev.approved else "REJECTED"
         lines += ["---", "", f"## Final Design Review (`{verdict}` · {rev.score}/100)", "", rev.summary, ""]
         lines += [f"- {gap}" for gap in rev.critical_gaps]
+    if state.lookups:
+        lines += ["", "---", "", "## Outside Sources Used", ""]
+        lines += [f"- {r.question}: `{r.sources.replace('`', '')}`" for r in state.lookups]
     return "\n".join(lines)
 
 
@@ -169,6 +176,7 @@ class OrchestratorEngine:
         self.config = config
         self.ollama = ollama
         self.workspace = workspace
+        self.library = ReferenceLibrary()
         self.state = RunState()
         self.cancel_event = asyncio.Event()
         self.force_approve_requested = False
@@ -181,6 +189,7 @@ class OrchestratorEngine:
         self._background: set[asyncio.Task[Any]] = set()
         self._run_start_time = 0.0
         self._last_tps_sample = 0.0
+        self._search_key = ""
 
     # ── Events ───────────────────────────────────────────────────────────────
 
@@ -219,6 +228,29 @@ class OrchestratorEngine:
         if tps > 0 and (force or now - self._last_tps_sample >= 0.45):
             self._last_tps_sample = now
             tele.tps_history = [*tele.tps_history[-47:], round(tps, 1)]
+
+    # ── Lookups ──────────────────────────────────────────────────────────────
+
+    def researcher(self, read: Reader) -> Researcher:
+        self._set_guard()  # A key or documentation may have been added since the run started
+        return Researcher(
+            read,
+            self.note,
+            self.library,
+            online=self.config.online_lookups,
+            search_key=self._search_key,
+            user_text=self._user_text(),
+            log=lambda question, sources: self.state.lookups.append(LookupRecord(question=question, sources=sources)),
+        )
+
+    def _user_text(self) -> str:
+        return "\n".join([self.state.prompt, *self.state.guidance, *self._pending_guidance])
+
+    def _set_guard(self) -> None:
+        """Strict command and file rules apply to every role as soon as outside text can reach any of them."""
+        self._search_key = load_key() if self.config.online_lookups else ""
+        self.workspace.guarded = bool(self._search_key or self.state.lookups or self.library.installed())
+        self.workspace.user_text = self._user_text()
 
     # ── Run control ──────────────────────────────────────────────────────────
 
@@ -264,6 +296,7 @@ class OrchestratorEngine:
         text = "\n".join(self._pending_guidance)
         self.state.guidance.extend(self._pending_guidance)
         self._pending_guidance.clear()
+        self.workspace.user_text = self._user_text()
         return text
 
     def _standing_guidance(self) -> str:
@@ -348,6 +381,7 @@ class OrchestratorEngine:
         self._last_tps_sample = 0.0
 
         self.workspace.write_enabled = self.config.write_files_to_disk
+        self._set_guard()
         if not self.workspace.persist and self.state.plan:
             # In-memory runs have no files on disk, so restore them from the saved deliverables
             for task in self.state.plan.tasks:

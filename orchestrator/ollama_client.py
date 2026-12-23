@@ -312,6 +312,7 @@ class OllamaClient:
         temperature: float = 0.35,
         keep_alive: str = "10m",
         think: str = "",
+        schema: Optional[dict[str, Any]] = None,
         on_token: Optional[TokenCallback] = None,
         cancel_event: Optional[asyncio.Event] = None,
     ) -> StreamMetrics:
@@ -331,6 +332,8 @@ class OllamaClient:
         }
         if tools:
             payload["tools"] = tools
+        if schema:
+            payload["format"] = schema
         if think:
             payload["think"] = False if think == "off" else think
 

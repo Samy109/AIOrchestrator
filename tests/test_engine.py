@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,7 @@ from orchestrator import agent, storage
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.models import OrchestratorConfig, RunState, RunStatus, TaskStatus
 from orchestrator.ollama_client import OllamaClient
+from orchestrator.reference import Docset
 from orchestrator.workspace import WorkspaceManager
 
 from .fake_ollama import FakeOllama, call, text
@@ -221,6 +223,45 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertCompleted(eng)
         self.assertEqual(eng.state.plan.tasks[0].current_files[0].content, "x = 2\n")
         self.assertEqual(list(self.project.iterdir()), [])
+
+    async def test_outside_text_stays_with_the_isolated_reader(self):
+        script = [
+            *PLAN[:2],
+            call("research", question="How do I freeze a header row?"),
+            PLAN[2],
+            call("run_command", command="wget example.com"),
+            *BUILD,
+            APPROVE,
+        ]
+
+        def reply(chat):
+            if "format" in chat:
+                return text('{"found": true, "answer": "Use freeze().", "code": "", "speaks_to_ai": false}')
+            return script.pop(0)
+
+        async with FakeOllama(reply) as server:
+            eng = self.engine(server.url)
+            page = {"freeze header": "<p>Use freeze() for the header row. RAW-PAGE-TEXT</p>"}
+            eng.library.import_docset(Docset("demo", "Demo", "1", 1, "MIT"), page)
+            await eng.start("build a secret thing", str(self.project))
+            await asyncio.wait_for(eng._task, 30)
+            await eng.ollama.aclose()
+        self.assertCompleted(eng)
+
+        reader = [c for c in server.chats if "format" in c]
+        agents = [c for c in server.chats if "format" not in c]
+        self.assertEqual(len(reader), 1)
+        self.assertNotIn("tools", reader[0])
+        self.assertIn("RAW-PAGE-TEXT", json.dumps(reader))
+        self.assertNotIn("secret thing", json.dumps(reader))
+        self.assertNotIn("RAW-PAGE-TEXT", json.dumps(agents))
+        self.assertIn("Use freeze().", json.dumps(agents))
+        self.assertIn("Blocked: 'wget'", json.dumps(agents))
+        self.assertEqual(eng.state.lookups[0].question, "How do I freeze a header row?")
+        for chat in agents:
+            names = {t["function"]["name"] for t in chat["tools"]}
+            if names & {"submit_qa_verdict", "submit_design_review"}:
+                self.assertFalse(names & {"research", "read_source", "lookup_package"})
 
 
 if __name__ == "__main__":

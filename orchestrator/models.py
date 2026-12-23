@@ -120,6 +120,7 @@ class OrchestratorConfig(BaseModel):
     write_files_to_disk: bool = True
     allow_shell_commands: bool = True
     command_timeout_sec: int = 120
+    online_lookups: bool = True  # Package versions, plus web search once a key is saved
     audio_enabled: bool = True
     audio_volume: float = 0.35
     theme: str = "system"  # "system", "light" or "dark"
@@ -299,6 +300,11 @@ class FeedEntry(BaseModel):
     timestamp: str = Field(default_factory=utc_now_iso)
 
 
+class LookupRecord(BaseModel):
+    question: str
+    sources: str
+
+
 class RunState(BaseModel):
     run_id: str = ""
     prompt: str = ""
@@ -311,6 +317,7 @@ class RunState(BaseModel):
     plan: Optional[DesignPlan] = None
     prior_plan: Optional[DesignPlan] = None  # Last finalized plan while the Director drafts a revision
     guidance: list[str] = Field(default_factory=list)  # Everything the user injected during the run
+    lookups: list[LookupRecord] = Field(default_factory=list)  # Outside sources the agents used
     working_commands: list[str] = Field(default_factory=list)  # Recent build/test commands that succeeded
     review_history: list[ReviewVerdict] = Field(default_factory=list)
     feed: list[FeedEntry] = Field(default_factory=list)

@@ -20,10 +20,11 @@ from .ollama_client import (
     ToolCallStreamError,
     ToolsNotSupportedError,
 )
-from .prompts import append_host_environment
+from .prompts import GUARDED_COMMANDS, append_host_environment, lookup_section
 from .text_tools import recover_tool_calls
 from .tool_executor import ToolExecutor
-from .tools import ROLE_COMPLETION_TOOL, ROLE_TOOLS
+from .research import ANSWER_FORM, Researcher
+from .tools import LOOKUP_ROLES, RESEARCH_TOOLS, ROLE_COMPLETION_TOOL, ROLE_TOOLS, TOOL_LOOKUP_PACKAGE
 from .workspace import detect_host_environment
 
 if TYPE_CHECKING:
@@ -79,6 +80,14 @@ class AgentStep:
 
         can_run = engine.config.allow_shell_commands and engine.workspace.persist
         self.tools = [t for t in ROLE_TOOLS[role] if can_run or t["function"]["name"] != "run_command"]
+        researcher = engine.researcher(self._read_isolated) if role in LOOKUP_ROLES else None
+        if researcher:
+            extra = [TOOL_LOOKUP_PACKAGE] if researcher.online else []
+            extra += RESEARCH_TOOLS if researcher.can_research else []
+            self.tools = self.tools[:-1] + extra + self.tools[-1:]
+            self.system_prompt += lookup_section(researcher.online, researcher.can_research)
+        if can_run and engine.workspace.guarded:
+            self.system_prompt += GUARDED_COMMANDS
         self.executor = ToolExecutor(
             role=role,
             required_tool=self.required_tool,
@@ -90,6 +99,7 @@ class AgentStep:
             cancel_event=engine.cancel_event,
             cycle=self.state.macro_cycle,
             expected_files=expected_files,
+            researcher=researcher,
             on_plan=self._publish_plan,
             on_working_command=self._remember_command,
         )
@@ -267,6 +277,28 @@ class AgentStep:
             await self.engine.note("\n[Progress Guard] Requiring write_file/edit_file this turn")
             return only("write_file", "edit_file", self.required_tool)
         return self.tools
+
+    async def _read_isolated(self, messages: list[Message]) -> str:
+        """Answer from outside text in a separate call: no tools, and nothing from this step's conversation."""
+        for think in dict.fromkeys(("off", "")):
+            try:
+                metrics = await self.engine.ollama.stream_chat(
+                    model=self.model,
+                    messages=messages,
+                    num_ctx=self.num_ctx,  # The same as the agent's, so the model is not reloaded
+                    temperature=0.1,
+                    keep_alive=self.role_config.keep_alive,
+                    think=think,
+                    schema=ANSWER_FORM,
+                    cancel_event=self.engine.cancel_event,
+                )
+            except ThinkingNotSupportedError:
+                continue
+            tele = self.state.telemetry
+            tele.total_prompt_tokens += metrics.prompt_tokens
+            tele.total_completion_tokens += metrics.completion_tokens
+            return metrics.content
+        return ""
 
     # ── Generation ───────────────────────────────────────────────────────────
 

@@ -14,7 +14,10 @@ from orchestrator.models import (
     THINK_OPTIONS,
 )
 from orchestrator.ollama_client import OllamaClient
+from orchestrator.reference import ReferenceLibrary
 from orchestrator.storage import save_config
+
+from .lookup_settings import LookupSettings
 
 
 AUTO_FALLBACK = "Pick another installed model automatically"
@@ -28,6 +31,7 @@ class ModelConfigDialog:
         config: OrchestratorConfig,
         ollama: OllamaClient,
         on_saved: Callable[[], None],
+        library: ReferenceLibrary,
     ) -> None:
         self.config = config
         self.ollama = ollama
@@ -55,6 +59,7 @@ class ModelConfigDialog:
         self._role_max_ctx_labels: dict[AgentRole, ui.label] = {}
         self.volume_slider = None
 
+        self.library = library
         self._build()
 
     def _build(self) -> None:
@@ -87,6 +92,8 @@ class ModelConfigDialog:
                                     "flat dense size=sm"
                                 ).classes("px-1.5")
                     self.roles_container = ui.column().classes("w-full gap-3")
+
+                self.lookups = LookupSettings(config, self.library)
 
                 with ui.column().classes("w-full gap-3"):
                     ui.label("Run").classes("text-base font-semibold")
@@ -132,6 +139,7 @@ class ModelConfigDialog:
                 ui.button("Save", on_click=self._save).props("color=primary unelevated").classes("px-5")
 
     async def open(self) -> None:
+        self.lookups.refresh()
         self.dialog.open()
         await self.refresh_models()
 
@@ -306,9 +314,12 @@ class ModelConfigDialog:
             if role in self._role_prompt_inputs:
                 rc.system_prompt_override = str(self._role_prompt_inputs[role].value or "")
 
+        problem = self.lookups.save()
         save_config(self.config)
         self.on_saved()
         self.dialog.close()
+        if problem:
+            ui.notify(problem, type="negative")
         ui.notify("Settings saved", type="positive")
         if shared := self.config.context_reload_models():
             ui.notify(

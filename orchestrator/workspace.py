@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from .context import clip_middle
+from .safety import command_problem, without_secrets, write_problem
 from .storage import replace_with_retry
 
 _ENV_CACHE_TTL_SEC = 600.0
@@ -49,7 +50,7 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 def _build_fresh_env() -> dict[str, str]:
     """Return a copy of os.environ with Windows Machine+User registry PATH/toolchain vars merged in."""
-    env = os.environ.copy()
+    env = without_secrets(dict(os.environ))
     if os.name != "nt":
         return env
     try:
@@ -425,6 +426,8 @@ class WorkspaceManager:
     every read sees them, so agents behave the same either way."""
 
     def __init__(self, root_folder: str = "") -> None:
+        self.guarded = False  # Strict rules for runs whose agents may see outside text
+        self.user_text = ""  # What the user asked for by name is exempt from some of them
         self.root: Optional[Path] = Path(root_folder).resolve() if root_folder else None
         self.write_enabled = True
         self.staged: dict[str, str] = {}
@@ -482,6 +485,16 @@ class WorkspaceManager:
             raise ValueError(f"Invalid project path: {path!r}")
         return clean
 
+    def _check_write(self, rel: str, content: str) -> None:
+        if not self.guarded:
+            return
+        try:
+            previous = self.load_text(rel).text
+        except (OSError, ValueError):
+            previous = ""
+        if problem := write_problem(rel, content, previous, self.user_text):
+            raise ValueError(f"Blocked: {problem}")
+
     @staticmethod
     def _atomic_write(target: Path, data: bytes) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -502,6 +515,7 @@ class WorkspaceManager:
     def write_text(self, relative_path: str, content: str) -> str:
         """Write (or stage) a file and return its normalized path. Existing newline style is kept."""
         rel = self.normalize(relative_path)
+        self._check_write(rel, content)
         newline = "\r\n" if rel.lower().endswith((".bat", ".cmd")) else "\n"
         encoding = "utf-8"
         if self.persist:
@@ -529,6 +543,7 @@ class WorkspaceManager:
         rel = self.normalize(relative_path)
         current = self.load_text(rel)
         updated, count = apply_edit(current.text, target_text, replacement_text, replace_all)
+        self._check_write(rel, updated)
         if self.persist:
             current.text = updated
             self._atomic_write(self._safe_resolve(rel), current.encode())
@@ -746,6 +761,8 @@ class WorkspaceManager:
             raise ValueError("Empty command.")
         if reason := blocked_reason(cmd, self.root):
             raise ValueError(f"Blocked {reason}. Only run commands that work inside the project folder.")
+        if self.guarded and (reason := command_problem(cmd, self.root, self.user_text)):
+            raise ValueError(f"Blocked: {reason}.")
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("Run stopped by user")
 

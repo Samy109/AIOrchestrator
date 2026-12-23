@@ -323,6 +323,60 @@ TOOL_SUBMIT_DESIGN_REVIEW: dict[str, Any] = {
 }
 
 
+TOOL_LOOKUP_PACKAGE: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "lookup_package",
+        "description": "Get the current versions of a library from its official registry. Use it before pinning a version.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "registry": {"type": "string", "enum": ["maven", "npm", "pypi"]},
+                "name": {"type": "string", "description": "Exact name, e.g. 'org.apache.poi:poi-ooxml', 'react' or 'httpx'."},
+            },
+            "required": ["registry", "name"],
+        },
+    },
+}
+
+TOOL_RESEARCH: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "research",
+        "description": (
+            "Ask one short question about a public library, API or concept. Answers come from the offline programming "
+            "reference or the web. Never include private data, file paths or code from the project."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "One specific question, at most 200 characters."},
+            },
+            "required": ["question"],
+        },
+    },
+}
+
+TOOL_READ_SOURCE: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "read_source",
+        "description": "Ask a question about one whole page: a source id from an earlier research answer, or a link the user gave.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string", "description": "A source id such as 'S1', or a link copied exactly from the user's request."},
+                "question": {"type": "string", "description": "What to find on that page."},
+            },
+            "required": ["source", "question"],
+        },
+    },
+}
+
+# QA and Review never get these, so their verdicts stay independent of outside text
+LOOKUP_ROLES = (AgentRole.DIRECTOR, AgentRole.ENGINEER)
+RESEARCH_TOOLS = [TOOL_RESEARCH, TOOL_READ_SOURCE]
+
 ROLE_TOOLS: dict[AgentRole, list[dict[str, Any]]] = {
     AgentRole.DIRECTOR: [
         TOOL_LIST_FILES,

@@ -336,3 +336,16 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 </script>
 """
+
+# A link an agent wrote can carry data in its address, so the full address is shown before anything opens
+LINK_GUARD_JS = """
+<script>
+document.addEventListener('click', (event) => {
+  const link = event.target.closest('.studio-markdown a[href]');
+  if (link && !link.getAttribute('href').startsWith('#') && !confirm('Open this link from an agent?\\n\\n' + link.href)) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}, true);
+</script>
+"""

@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from nicegui import app, run, ui
 
@@ -23,7 +24,7 @@ from .components.model_config import ModelConfigDialog
 from .components.pipeline_header import STATUS_COLORS, PipelineHeader
 from .components.plan_sidebar import PlanSidebar
 from .components.telemetry_bar import TelemetryBar
-from .theme import BAD, CANVAS, GOOD, STUDIO_CSS, THEME_WATCH_JS, pill
+from .theme import BAD, CANVAS, GOOD, LINK_GUARD_JS, STUDIO_CSS, THEME_WATCH_JS, pill
 from .window import WINDOW_TITLE, style_title_bar, system_prefers_dark
 
 # ── Server-wide persistent orchestrator instances ────────────────────────────
@@ -79,6 +80,7 @@ async def studio_page() -> None:
     ui.add_head_html(STUDIO_CSS)
     ui.add_head_html(AUDIO_JS_INIT)
     ui.add_head_html(THEME_WATCH_JS)
+    ui.add_head_html(LINK_GUARD_JS)
 
     dark = ui.dark_mode(value=_DARK_VALUES[_config.theme])
     ui.on("studio_theme", lambda e: style_title_bar(bool(e.args)))
@@ -122,7 +124,7 @@ async def studio_page() -> None:
     def on_config_saved() -> None:
         pipeline_header.update(_engine.state, _config)
 
-    model_dialog = ModelConfigDialog(_config, _ollama, on_saved=on_config_saved)
+    model_dialog = ModelConfigDialog(_config, _ollama, on_saved=on_config_saved, library=_engine.library)
 
     # Run History dialog
     history_dialog = ui.dialog()
@@ -446,6 +448,17 @@ async def studio_page() -> None:
         files_panel.refresh()
 
     ui.timer(0.1, init_ollama_check, once=True)
+
+
+@app.middleware("http")
+async def only_local_content(request: Any, call_next: Any) -> Any:
+    """Agents write what this window shows. Nothing they write may load from, or send to, another computer."""
+    response = await call_next(request)
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; form-action 'self'; frame-src 'none'; "
+        "object-src 'none'; base-uri 'self'"
+    )
+    return response
 
 
 def run_studio(reload: bool = False) -> None:

@@ -9,6 +9,9 @@ from typing import Any, Awaitable, Callable, Optional
 from .coerce import as_bool, as_int, as_str_list, as_text
 from .context import ReadKey, tool_output_limit
 from .models import AgentRole, DesignPlan, DesignTask, FileArtifact, OrchestratorConfig
+from .registries import LookupFailed
+from .research import Researcher
+from .safety import filter_lines
 from .workspace import WorkspaceManager, check_syntax
 
 Note = Callable[[str], Awaitable[None]]
@@ -26,6 +29,8 @@ _BUILD_RE = re.compile(
 _NOT_A_CHECK_RE = re.compile(r"\b(?:pip3?|npm|pnpm|yarn|uv|poetry)\s+(?:install|add|i|ci)\b|--version|--collect-only|--help", re.I)
 _RAN_TESTS_RE = re.compile(r"tests run:\s*[1-9]|\b[1-9]\d* (?:passed|passing)|ran [1-9]\d* tests?", re.I)
 _NO_TESTS_RE = re.compile(r"no tests ran|ran 0 tests|collected 0 items|tests run:\s*0\b|no test files|no tests? found", re.I)
+# Text here came from the internet, through a package manager
+_INSTALLED_RE = re.compile(r"(?:^|/)(?:node_modules|site-packages|vendor|\.venv|venv)/")
 _ERROR_LINE_RE = re.compile(r"syntax error|Exception|Error:|\[ERROR\]|FAILURE|FAILED|error\[", re.I)
 _NOISE_RE = re.compile(r"\[Help |For more information|Re-run Maven|To see the full")
 # The Director arguing with itself inside a task ("tighter than ^? NO, define: ..."), which the Engineer then reopens
@@ -89,6 +94,7 @@ class ToolExecutor:
         cancel_event: asyncio.Event,
         cycle: int,
         expected_files: Optional[list[str]] = None,
+        researcher: Optional[Researcher] = None,
         on_plan: Callable[[DesignPlan], None] = lambda plan: None,
         on_working_command: Callable[[str], None] = lambda command: None,
     ) -> None:
@@ -102,6 +108,7 @@ class ToolExecutor:
         self.cancel_event = cancel_event
         self.cycle = cycle
         self.expected_files = [self._norm(p) for p in expected_files or []]
+        self.researcher = researcher
         self.on_plan = on_plan
         self.on_working_command = on_working_command
 
@@ -183,6 +190,8 @@ class ToolExecutor:
                 ok=False,
             )
         text = await asyncio.to_thread(self.workspace.read_numbered, rel, start, end, self.output_limit)
+        if _INSTALLED_RE.search(rel):
+            text = filter_lines(text)
         await self.note(f"\n[Tool] read_file('{rel}' L{start or 1}-{end or 'end'}) → {len(text):,} chars")
         return ToolResult(f"{rel} {text}", meta={"tool": "read_file", "path": rel, "start": start, "end": end})
 
@@ -193,6 +202,27 @@ class ToolExecutor:
         matches = await asyncio.to_thread(self.workspace.search_in_files, query)
         await self.note(f"\n[Tool] search_in_files('{query}') → {len(matches)} match(es)")
         return ToolResult("\n".join(matches) or f"No matches for '{query}'.", meta={"tool": "search_in_files"})
+
+    async def _look_up(self, name: str, answer: Callable[[Researcher], Awaitable[str]]) -> ToolResult:
+        if self.researcher is None:
+            return _misuse(f"{name} is not available in this step.")
+        try:
+            return ToolResult(await answer(self.researcher), meta={"tool": name})
+        except LookupFailed as exc:
+            await self.note(f"\n[Lookup] {name} ✗ {exc}")
+            return _failed(str(exc))
+
+    async def _lookup_package(self, args: dict[str, Any], final_turn: bool) -> ToolResult:
+        registry, name = as_text(args.get("registry")), as_text(args.get("name"))
+        return await self._look_up("lookup_package", lambda r: r.package(registry, name))
+
+    async def _research(self, args: dict[str, Any], final_turn: bool) -> ToolResult:
+        question = as_text(args.get("question"))
+        return await self._look_up("research", lambda r: r.research(question))
+
+    async def _read_source(self, args: dict[str, Any], final_turn: bool) -> ToolResult:
+        source, question = as_text(args.get("source")), as_text(args.get("question"))
+        return await self._look_up("read_source", lambda r: r.read_source(source, question))
 
     # ── Changes ──────────────────────────────────────────────────────────────
 
@@ -240,6 +270,7 @@ class ToolExecutor:
         self.read_counts.clear()  # The command may have changed any file
         await self.emit("files_updated", {"paths": []})
 
+        res["stdout"], res["stderr"] = filter_lines(res["stdout"]), filter_lines(res["stderr"])
         blob = f"{res['stdout']}\n{res['stderr']}"
         # Piped commands can hide Maven's exit code
         failed = res["exit_code"] != 0 or "BUILD FAILURE" in blob
