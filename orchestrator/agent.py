@@ -79,7 +79,7 @@ class AgentStep:
         self.guidance: list[str] = []  # Delivered during this step; must survive history resets
 
         can_run = engine.config.allow_shell_commands and engine.workspace.persist
-        self.tools = [t for t in ROLE_TOOLS[role] if can_run or t["function"]["name"] != "run_command"]
+        self.tools = [t for t in ROLE_TOOLS[role] if can_run or t["function"]["name"] not in ("run_command", "run_script")]
         researcher = engine.researcher(self._read_isolated) if role in LOOKUP_ROLES else None
         if researcher:
             extra = [TOOL_LOOKUP_PACKAGE] if researcher.online else []

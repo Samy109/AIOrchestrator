@@ -11,7 +11,7 @@ from .context import ReadKey, tool_output_limit
 from .models import AgentRole, DesignPlan, DesignTask, FileArtifact, OrchestratorConfig
 from .registries import LookupFailed
 from .research import Researcher
-from .safety import filter_lines
+from .safety import filter_lines, inline_script
 from .workspace import WorkspaceManager, check_syntax
 
 Note = Callable[[str], Awaitable[None]]
@@ -261,6 +261,8 @@ class ToolExecutor:
         command = as_text(args.get("command")).strip()
         if not command:
             return _misuse("run_command requires 'command'.")
+        if script := inline_script(command):
+            return await self._run_script({"language": script[0], "code": script[1]}, final_turn)
         await self.note(f"\n[Tool] run_command('{command}') running...")
         res = await self.workspace.run_command(
             command,
@@ -268,21 +270,35 @@ class ToolExecutor:
             max_output_chars=min(14_000, self.output_limit),
             cancel_event=self.cancel_event,
         )
-        self.read_counts.clear()  # The command may have changed any file
-        await self.emit("files_updated", {"paths": []})
-
-        res["stdout"], res["stderr"] = filter_lines(res["stdout"]), filter_lines(res["stderr"])
-        blob = f"{res['stdout']}\n{res['stderr']}"
         # Piped commands can hide Maven's exit code
-        failed = res["exit_code"] != 0 or "BUILD FAILURE" in blob
-        self.command_failed = failed
+        self.command_failed = res["exit_code"] != 0 or "BUILD FAILURE" in f"{res['stdout']}\n{res['stderr']}"
         self.last_command = res
-        nudge = await self._assess(command, blob, failed)
+        return await self._report_run("run_command", command, res, self.command_failed)
+
+    async def _run_script(self, args: dict[str, Any], final_turn: bool) -> ToolResult:
+        language, code = as_text(args.get("language")).strip().lower(), as_text(args.get("code"))
+        if not code.strip():
+            return _misuse("run_script requires 'language' and 'code'.")
+        await self.note(f"\n[Tool] run_script({language}) running...\n{code.strip()[:1500]}")
+        res = await self.workspace.run_script(
+            language,
+            code,
+            timeout_sec=self.config.command_timeout_sec,
+            max_output_chars=min(14_000, self.output_limit),
+            cancel_event=self.cancel_event,
+        )
+        return await self._report_run("run_script", res["command"], res, res["exit_code"] != 0)
+
+    async def _report_run(self, tool: str, command: str, res: dict[str, Any], failed: bool) -> ToolResult:
+        self.read_counts.clear()  # It may have changed any file
+        await self.emit("files_updated", {"paths": []})
+        res["stdout"], res["stderr"] = filter_lines(res["stdout"]), filter_lines(res["stderr"])
+        nudge = await self._assess(command, f"{res['stdout']}\n{res['stderr']}", failed)
 
         status = "timed out" if res["timed_out"] else f"exit {res['exit_code']}"
         error_line = self._error_signature if failed else ""
         await self.note(
-            f"[Tool] run_command {'✗' if failed else '✓'} {status} ({res['elapsed_sec']}s)"
+            f"[Tool] {tool} {'✗' if failed else '✓'} {status} ({res['elapsed_sec']}s)"
             + (f" | {error_line[:140]}" if error_line else "")
         )
         sections = [f"$ {command}\n{status} in {res['elapsed_sec']}s"]
@@ -290,7 +306,7 @@ class ToolExecutor:
         if len(sections) == 1:
             sections.append("(no output)")
         return ToolResult(
-            "\n".join(sections), ok=not failed, meta={"tool": "run_command", "command": command}, nudge=nudge
+            "\n".join(sections), ok=not failed, meta={"tool": tool, "command": command}, nudge=nudge
         )
 
     async def _assess(self, command: str, blob: str, failed: bool) -> str:

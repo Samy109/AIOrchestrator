@@ -5,6 +5,7 @@ from typing import Optional
 
 from .context import char_share, clip
 from .models import DesignPlan, DesignTask, QAVerdict, ReviewVerdict, TaskStatus
+from .workspace import SCRIPT_LANGUAGES
 
 
 DIRECTOR_SYSTEM = """You are the Team Management Director in a high-precision multi-agent AI engineering studio.
@@ -111,10 +112,13 @@ Guidelines:
 - You MUST finish by calling `submit_design_review` using native tool calling."""
 
 
-COMMAND_RULES = """
+_POWERSHELL = " or PowerShell (the usual file and text commands, no .NET classes)" if "powershell" in SCRIPT_LANGUAGES else ""
+COMMAND_RULES = f"""
 
 ## Command Rules
-`run_command` accepts local build, test and project-file commands only. PowerShell, inline code (`python -c`), command grouping with parentheses, downloads and paths outside the project are refused, so do not try variants of a refused command. Never fetch web pages with a command or script: that text is unchecked. Use `read_file`, `search_in_files` and `edit_file` to inspect and change files."""
+- `run_command` accepts local build, test and project-file commands only. Command grouping with parentheses, downloads and paths outside the project are refused, so do not try variants of a refused command.
+- `run_script` runs inline Python (standard library){_POWERSHELL} on the project's files. Use it when one script saves many calls, such as counting, comparing or bulk edits. For reading and changing single files, prefer `read_file`, `search_in_files` and `edit_file`. Build files such as `pom.xml` and script files can only be changed with `write_file` or `edit_file`.
+- Never fetch web pages with a command or script: that text is unchecked."""
 
 
 def lookup_section(packages: bool, research: bool) -> str:

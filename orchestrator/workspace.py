@@ -13,6 +13,8 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -20,7 +22,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from .context import clip_middle
-from .safety import command_problem, without_secrets, write_problem
+from .safety import CONTROL_FILES, command_problem, without_secrets, write_problem
 from .storage import replace_with_retry
 
 _ENV_CACHE_TTL_SEC = 600.0
@@ -45,6 +47,8 @@ _SCRATCH_LOGS = {
     "err.log", "stderr.log", "stdout.log", "tmp.log", "temp.log", "output.log",
 }
 _MAX_TEXT_BYTES = 2_000_000
+_GUARDS_DIR = Path(__file__).with_name("guards")
+SCRIPT_LANGUAGES = ("python", "powershell") if os.name == "nt" else ("python",)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
@@ -763,23 +767,68 @@ class WorkspaceManager:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("Run stopped by user")
 
+        logs_before = self._scratch_logs()
+        res = await self._run_process(cmd, "", _build_fresh_env(), timeout_sec, max_output_chars, cancel_event)
+        if absorbed := self._absorb_new_scratch_logs(logs_before):
+            res["stdout"] = clip_middle(f"{res['stdout']}\n{absorbed}".strip(), max_output_chars)
+        return {"command": cmd, **res}
+
+    async def run_script(
+        self,
+        language: str,
+        code: str,
+        timeout_sec: int = 120,
+        max_output_chars: int = 14_000,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> dict[str, Any]:
+        """Run inline code that may only work with files inside the project folder. See orchestrator/guards."""
+        if not self.root or not self.root.exists():
+            raise RuntimeError("No project folder selected.")
+        if language not in SCRIPT_LANGUAGES:
+            raise ValueError(f"Scripts can be written in: {', '.join(SCRIPT_LANGUAGES)}.")
+        if not code.strip():
+            raise ValueError("Empty script.")
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Run stopped by user")
         env = _build_fresh_env()
+        with tempfile.TemporaryDirectory(prefix="orchestrator_", ignore_cleanup_errors=True) as temp:
+            env.update(TEMP=temp, TMP=temp, TMPDIR=temp)
+            if language == "python":  # The base interpreter, so scripts cannot see this app's own packages
+                python = str(Path(sys.base_prefix) / "python.exe") if os.name == "nt" else sys._base_executable
+                args = [python, "-I", "-X", "utf8", str(_GUARDS_DIR / "python_guard.py"), str(self.root), temp]
+            else:
+                system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+                args = [str(system / "WindowsPowerShell" / "v1.0" / "powershell.exe"), "-NoProfile", "-NonInteractive"]
+                args += ["-ExecutionPolicy", "Bypass", "-File", str(_GUARDS_DIR / "powershell_guard.ps1"), str(self.root)]
+            res = await self._run_process(
+                [*args, CONTROL_FILES], code, env, timeout_sec, max_output_chars, cancel_event
+            )
+        return {"command": f"{language} script", **res}
+
+    async def _run_process(
+        self,
+        command: str | list[str],
+        stdin: str,
+        env: dict[str, str],
+        timeout_sec: int,
+        max_output_chars: int,
+        cancel_event: Optional[asyncio.Event],
+    ) -> dict[str, Any]:
+        """Run a shell command, or a program given as a list, and return its exit code and bounded output."""
         env.setdefault("PYTHONIOENCODING", "utf-8")
         env.setdefault("NO_COLOR", "1")
-        logs_before = self._scratch_logs()
         platform_args: dict[str, Any] = (
             {"creationflags": _NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
         )
         start = time.perf_counter()
-        proc = await asyncio.create_subprocess_shell(
-            cmd,
-            cwd=str(self.root),
-            env=env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            **platform_args,
-        )
+        platform_args |= {"cwd": str(self.root), "env": env}
+        platform_args |= {"stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE}
+        if isinstance(command, str):
+            proc = await asyncio.create_subprocess_shell(command, stdin=asyncio.subprocess.DEVNULL, **platform_args)
+        else:
+            proc = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE, **platform_args)
+            proc.stdin.write(stdin.encode("utf-8", "replace"))
+            proc.stdin.close()
         out, err = _OutputTail(max_output_chars), _OutputTail(max_output_chars)
 
         async def pump(stream: Any, sink: _OutputTail) -> None:
@@ -813,12 +862,9 @@ class WorkspaceManager:
 
         elapsed = round(time.perf_counter() - start, 2)
         stdout, stderr = out.text(), err.text()
-        if absorbed := self._absorb_new_scratch_logs(logs_before):
-            stdout = f"{stdout}\n{absorbed}".strip()
         if timed_out:
             stderr = f"{stderr}\nCommand timed out after {elapsed}s and was terminated.".strip()
         return {
-            "command": cmd,
             "exit_code": -1 if timed_out else int(proc.returncode or 0),
             "timed_out": timed_out,
             "elapsed_sec": elapsed,

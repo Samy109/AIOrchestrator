@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from .models import AgentRole
+from .workspace import SCRIPT_LANGUAGES
 
 TOOL_LIST_FILES: dict[str, Any] = {
     "type": "function",
@@ -377,6 +378,26 @@ TOOL_READ_SOURCE: dict[str, Any] = {
 LOOKUP_ROLES = (AgentRole.DIRECTOR, AgentRole.ENGINEER)
 RESEARCH_TOOLS = [TOOL_RESEARCH, TOOL_READ_SOURCE]
 
+TOOL_RUN_SCRIPT: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "run_script",
+        "description": (
+            "Run a short inline script against the project's files, without saving it to a file: counting, comparing, "
+            "extracting, checking data or bulk edits. It starts in the project folder and cannot use the network, start "
+            "programs or leave that folder. Builds and tests go through run_command."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "language": {"type": "string", "enum": list(SCRIPT_LANGUAGES)},
+                "code": {"type": "string", "description": "The script itself, with normal quotes and line breaks. Print what you need."},
+            },
+            "required": ["language", "code"],
+        },
+    },
+}
+
 ROLE_TOOLS: dict[AgentRole, list[dict[str, Any]]] = {
     AgentRole.DIRECTOR: [
         TOOL_LIST_FILES,
@@ -393,6 +414,7 @@ ROLE_TOOLS: dict[AgentRole, list[dict[str, Any]]] = {
         TOOL_WRITE_FILE,
         TOOL_EDIT_FILE,
         TOOL_RUN_COMMAND,
+        TOOL_RUN_SCRIPT,
         TOOL_SUBMIT_TASK_DELIVERABLE,
     ],
     AgentRole.QA: [
@@ -400,6 +422,7 @@ ROLE_TOOLS: dict[AgentRole, list[dict[str, Any]]] = {
         TOOL_READ_FILE,
         TOOL_SEARCH_FILES,
         TOOL_RUN_COMMAND,
+        TOOL_RUN_SCRIPT,
         TOOL_SUBMIT_QA_VERDICT,
     ],
     AgentRole.REVIEW: [
@@ -407,6 +430,7 @@ ROLE_TOOLS: dict[AgentRole, list[dict[str, Any]]] = {
         TOOL_READ_FILE,
         TOOL_SEARCH_FILES,
         TOOL_RUN_COMMAND,
+        TOOL_RUN_SCRIPT,
         TOOL_SUBMIT_DESIGN_REVIEW,
     ],
 }

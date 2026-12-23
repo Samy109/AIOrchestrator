@@ -247,6 +247,21 @@ def command_problem(command: str, root: Path, user_text: str = "") -> str:
     return ""
 
 
+_INLINE_RE = re.compile(
+    r"\s*(?:(?P<python>python3?|py)(?:\.exe)?(?:\s+-[uBIE3])*\s+-c"
+    r"|(?:powershell|pwsh)(?:\.exe)?(?:\s+-(?:NoProfile|NoLogo|NonInteractive|(?:ExecutionPolicy|ep)\s+\w+))*\s+-(?:Command|c))"
+    r"\s+\"(?P<code>(?:[^\"\\]|\\.)*)\"\s*",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def inline_script(command: str) -> tuple[str, str] | None:
+    """(language, code) when a command does nothing but run inline code, which `run_script` can do safely."""
+    if not (m := _INLINE_RE.fullmatch(command)):
+        return None
+    return ("python" if m["python"] else "powershell"), m["code"].replace('\\"', '"')
+
+
 def _segment_problem(segment: str, root: Path, user_text: str) -> str:
     for target in _REDIRECT_RE.findall(segment):
         if not target.startswith("&") and target.lower() != "nul" and (_outside(target, root) or protected_path(target)):
@@ -281,6 +296,8 @@ def _segment_problem(segment: str, root: Path, user_text: str) -> str:
         if program not in _READ_ONLY and any(protected_path(a) or _shadows_tool(a) for a in args):
             return "tool and editor control files may not be replaced"
         return ""
+    if program in ("powershell", "pwsh"):
+        return "PowerShell does not run here; use run_script with language 'powershell'"
     if program in _NEVER or (program not in _BUILD_TOOLS and not mentions(user_text, program)):
         return f"'{program[:40]}' is not an allowed build, test or file command"
     if program in _INTERPRETERS:
@@ -289,7 +306,7 @@ def _segment_problem(segment: str, root: Path, user_text: str) -> str:
             return "that Python module is not a build or test tool"
         own = args[:module]  # What follows -m belongs to the module
         if not args or any(_CODE_FLAGS_RE.match(a) or re.match(r"^-[a-z]*c\W", a, re.IGNORECASE) for a in own):
-            return "inline code is not allowed; put it in a project file"
+            return "inline code does not run here; use run_script for Python, or put it in a project file"
     if program == "npx" and not any(a in ("--no", "--no-install") for a in args):
         return "use 'npx --no-install' so only packages already in the project run"
     return ""
@@ -330,6 +347,10 @@ _DOWNLOADER_RE = re.compile(
     r"|start-bitstransfer|bitsadmin|certutil|mshta|regsvr32|rundll32|schtasks|encodedcommand|frombase64string)\b|\s-enc?\s",
     re.IGNORECASE,
 )
+
+
+# What scripts may not write: files that builds, editors or Windows act on. `write_problem` checks those one by one
+CONTROL_FILES = "|".join((_PROTECTED_RE.pattern, _MANIFEST_RE.pattern, _SCRIPT_RE.pattern, r"(?:^|/)(?:mvnw|gradlew)$"))
 
 
 def protected_path(path: str) -> bool:
