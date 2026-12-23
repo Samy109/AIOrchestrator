@@ -39,6 +39,13 @@ _UNFINISHED_RE = re.compile(
     r"|actually,? (?:no|wait|let'?s|let me)\b)|[—–]\s*(?i:define:)"
 )
 
+_CHECK_PLANS_FROM = 3  # Smaller plans have little to contradict
+_PLAN_CHECK = """The plan is saved but not handed off yet. Check it once against these three points:
+1. Work through every example, expected result and expected structure in the tasks. Each must give exactly what the user asked for and agree with the rule stated next to it.
+2. Compare each task with the architecture and with the tasks that use its work: same names, signatures, formats and behavior.
+3. For each pitfall in your guidelines that this project touches, make sure the task that builds that part states the required behavior.
+Call add_design_task again, with the same id and the full corrected task, only for tasks that are wrong or miss something. Then call finalize_design_plan. If nothing is wrong, call it right away."""
+
 
 @dataclass
 class ToolResult:
@@ -131,6 +138,7 @@ class ToolExecutor:
 
     def reset_plan(self) -> None:
         self.plan = DesignPlan(cycle=self.cycle)
+        self._challenged.discard("plan_check")
         self.on_plan(self.plan)
 
     def missing_files(self) -> list[str]:
@@ -435,6 +443,10 @@ class ToolExecutor:
             )
         ):
             return pushback
+        if len(self.plan.tasks) >= _CHECK_PLANS_FROM and "plan_check" not in self._challenged and not final_turn:
+            self._challenged.add("plan_check")
+            await self.note("\n[Plan Check] Looking for contradictions and missed pitfalls before the hand-off")
+            return ToolResult(_PLAN_CHECK)
         self.plan.title = self.plan.title or "Design Plan"
         self.plan.plan_finalized = True
         await self.note(f"\n[Tool] finalize_design_plan() ✓ {len(self.plan.tasks)} task(s) locked in")

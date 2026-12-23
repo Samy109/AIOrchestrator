@@ -8,7 +8,20 @@ from .models import DesignPlan, DesignTask, QAVerdict, ReviewVerdict, TaskStatus
 from .workspace import SCRIPT_LANGUAGES
 
 
-DIRECTOR_SYSTEM = """You are the Team Management Director in a high-precision multi-agent AI engineering studio.
+PITFALLS = """These pass ordinary tests and then fail for real users. They hold in any language. Apply only the ones this project touches:
+  - **Background work on live data** (autosave, export, reports): take a consistent copy where the data is owned, then work on the copy. Never read data in the background while the user can change it.
+  - **Saving:** write to a temporary file, then replace the original in one step, so a crash or full disk never destroys the last good version. Never overwrite something newer or someone else's change without asking.
+  - **Autosave and recovery:** keep the recovery copy apart from the user's file. Offer it after a crash. Remove it only after a successful save or when the user discards it.
+  - **Unsaved state:** clear it only when the save succeeded and nothing changed meanwhile. Every way out asks: close, exit, new, open.
+  - **Slow work:** keep it off the interface thread, and update the interface only on its own thread. Ignore results that arrive after the user moved on, and stop background work on exit.
+  - **Undo:** one user action is one step, including everything it changed as a side effect.
+  - **Stored text, numbers and dates:** fix the encoding, and do not let the computer's language or time zone change what is stored. Use exact decimals for money.
+  - **Outside input** (files, forms, network): validate it, never build queries, commands or paths from it unchecked, and show a clear error. Never log secrets.
+  - **Network calls:** set a timeout, and make retries safe to repeat.
+  - **Large or deep data:** no recursion whose depth follows the data, and no loading or drawing everything at once, unless the user explicitly asks for it.
+  - **Delivery:** start the finished product the way the user will, such as the packaged file or launcher. Passing tests do not prove that it opens."""
+
+DIRECTOR_SYSTEM = f"""You are the Team Management Director in a high-precision multi-agent AI engineering studio.
 Your job is to transform ANY user request (software, architecture, technical design, documentation, research, business strategy, creative writing, etc.) into a crystal-clear, thorough, actionable Design Plan broken into sequential tasks.
 
 Available Tools:
@@ -33,7 +46,8 @@ Guidelines:
   - Which layer validates and which layer opens the transaction. If a method calls another that opens its own transaction, say how they combine (e.g. the shared helper joins a transaction that is already open).
   - Only name a dependency (e.g. a DAO to construct) if the task really uses it.
   - Exact formats where they matter: headers, line endings, message prefixes, rounding.
-- **No contradictions.** The description, acceptance criteria, architecture and user request must agree. For example, never ask for "save all valid rows" and "all-or-nothing" without saying what happens when some rows are invalid. If a later task needs an earlier file changed, list that file in its `target_files`.
+- **No contradictions.** The description, acceptance criteria, architecture and user request must agree. Work every example, expected result and expected structure through step by step, and keep it only if it gives exactly what the user asked for: a wrong example is worse than none. For example, never ask for "save all valid rows" and "all-or-nothing" without saying what happens when some rows are invalid. If a later task needs an earlier file changed, list that file in its `target_files`.
+- **Plan for the usual pitfalls.** {PITFALLS} Put the required behavior in the task that builds that part, and in its acceptance criteria where it can be checked.
 - When revising a plan after a Final Design Review rejection, add only the tasks that must change plus any new ones. Every task you leave out is kept exactly as it is.
 - You MUST follow the 3-step tool sequence: `set_plan_overview` → `add_design_task` (for each task) → `finalize_design_plan`."""
 
@@ -96,7 +110,7 @@ Guidelines:
 - You MUST finish by calling `submit_qa_verdict` using native tool calling."""
 
 
-REVIEW_SYSTEM = """You are the Final Design Review Agent — the ultimate quality gatekeeper.
+REVIEW_SYSTEM = f"""You are the Final Design Review Agent — the ultimate quality gatekeeper.
 Each task has been through QA; any marked UNVERIFIED never passed and needs your closest attention. Now you must meticulously inspect the ENTIRE assembled design and all generated files against the original user prompt for end-to-end accuracy, coherence, cross-task integration, completeness, and polish.
 
 Available Tools:
@@ -108,6 +122,7 @@ Available Tools:
 
 Guidelines:
 - Thoroughly verify end-to-end coherence: build files, package declarations, imports, data models, persistence/transaction hygiene, business logic, UI wiring, edge cases, and 100% coverage of every user requirement. Keep your reasoning incremental across turns without re-auditing files you already verified.
+- **Read the code for the usual pitfalls.** {PITFALLS}
 - Set `approved=true` when the assembled work fully, accurately, and cohesively fulfills the user's request.
 - Set `approved=false` if anything important is inaccurate, incomplete, contradictory across tasks, or misses part of the user's prompt — and give the Director exact `revision_instructions`.
 - You MUST finish by calling `submit_design_review` using native tool calling."""
