@@ -155,6 +155,20 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sent["content"], expected or "on it")
                 self.assertEqual(sent.get("thinking"), None if expected else "use a map")
 
+    async def test_long_thinking_is_kept_whole_in_a_large_context(self):
+        plan = " ".join(f"step{i}" for i in range(6_000))  # Over 50,000 characters
+        script = [*PLAN, {**BUILD[0], "thinking": plan}, *BUILD[1:], APPROVE]
+        async with FakeOllama(script) as server:
+            eng = self.engine(server.url)
+            for rc in eng.config.roles.values():
+                rc.num_ctx = 96_000
+            await eng.start("build it", str(self.project))
+            await asyncio.wait_for(eng._task, 30)
+            await eng.ollama.aclose()
+        self.assertCompleted(eng)
+        sent = next(m for m in server.chats[len(PLAN) + 1]["messages"] if m["role"] == "assistant")
+        self.assertEqual(sent["content"], f"<think>{plan}</think>")
+
     async def test_failure_reports_real_reason(self):
         eng, _ = await self.run_script(lambda body: 500)
         self.assertEqual(eng.state.status, RunStatus.ERROR)
