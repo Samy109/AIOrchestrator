@@ -48,6 +48,8 @@ class FakeOllama:
                 payload = json.dumps({"models": self.models}).encode()
             elif path == "/api/ps":
                 payload = b'{"models": []}'
+            elif path == "/api/show":
+                payload = json.dumps(next((m for m in self.models if m["name"] == body["model"]), {})).encode()
             elif path == "/api/chat":
                 self.chats.append(body)
                 reply = self.script(body) if callable(self.script) else self.script.pop(0)

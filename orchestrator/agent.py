@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
-from .context import Message, compact, estimate_tokens, for_model, message_budget
+from .context import Message, char_share, clip_middle, compact, estimate_tokens, for_model, message_budget
 from .models import AgentRole, DesignPlan, FeedEntry, FileArtifact, utc_now_iso
 from .ollama_client import (
     ModelUnavailableError,
@@ -439,11 +439,9 @@ class AgentStep:
             "tool_calls": [{"function": {"name": c.name, "arguments": c.arguments}} for c in calls],
         }
         if metrics.thinking:
-            # Verbatim, so the rendered tokens keep matching Ollama's cached prefix
-            text = metrics.thinking
-            if len(text) > 24_000:
-                text = f"{text[:8_000]}\n... [middle thinking condensed] ...\n{text[-15_500:]}"
-            reply["thinking"] = text
+            # Verbatim, so the rendered tokens keep matching Ollama's cached prefix. Only a huge one is shortened:
+            # whatever is missing here gets worked out again.
+            reply["thinking"] = clip_middle(metrics.thinking, max(24_000, char_share(self.num_ctx, 0.3)))
         self.messages.append(reply)
 
         nudge = ""

@@ -140,6 +140,21 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(server.chats[0]["think"], "low")
         self.assertEqual(sum("think" in c for c in server.chats), 4)
 
+    async def test_earlier_thinking_reaches_every_model(self):
+        for caps, template, expected in (
+            (["tools", "thinking"], "", None),
+            (["tools"], "x [THINK] y", "[THINK]use a map[/THINK]on it"),
+            (["tools"], "", "<think>use a map</think>on it"),
+        ):
+            with self.subTest(caps=caps, template=template):
+                first = {**BUILD[0], "thinking": "use a map", "content": "on it"}
+                _, server = await self.run_script(
+                    [*PLAN, first, *BUILD[1:], APPROVE], [{"name": "m1", "capabilities": caps, "template": template}]
+                )
+                sent = next(m for m in server.chats[len(PLAN) + 1]["messages"] if m["role"] == "assistant")
+                self.assertEqual(sent["content"], expected or "on it")
+                self.assertEqual(sent.get("thinking"), None if expected else "use a map")
+
     async def test_failure_reports_real_reason(self):
         eng, _ = await self.run_script(lambda body: 500)
         self.assertEqual(eng.state.status, RunStatus.ERROR)

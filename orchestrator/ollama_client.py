@@ -211,6 +211,7 @@ class OllamaClient:
     def __init__(self, base_url: str = "http://localhost:11434") -> None:
         self.base_url = ""
         self._ctx_cache: dict[str, int] = {}
+        self._marks_cache: dict[str, Optional[tuple[str, str]]] = {}
         self._http: Optional[httpx.AsyncClient] = None
         self._http_loop: Optional[asyncio.AbstractEventLoop] = None
         self.set_base_url(base_url)
@@ -222,6 +223,7 @@ class OllamaClient:
         if url != self.base_url:
             self.base_url = url
             self._ctx_cache.clear()
+            self._marks_cache.clear()
 
     def _client(self) -> httpx.AsyncClient:
         loop = asyncio.get_running_loop()
@@ -249,6 +251,38 @@ class OllamaClient:
                 self._ctx_cache[model_name] = value
                 return value
         return None
+
+    async def _thinking_marks(self, model: str) -> Optional[tuple[str, str]]:
+        """The markers to send earlier thinking in, or None when Ollama passes it to the model by itself.
+
+        Imported models often lack the "thinking" capability. Ollama then drops the thinking from the history
+        without an error, and the model works everything out again on every turn."""
+        if model in self._marks_cache:
+            return self._marks_cache[model]
+        try:
+            resp = await self._client().post(f"{self.base_url}/api/show", json={"model": model})
+            resp.raise_for_status()
+            info = resp.json()
+        except (httpx.HTTPError, ValueError):
+            return None  # Not cached: the next turn may succeed
+        capabilities = info.get("capabilities")
+        marks = None
+        if isinstance(capabilities, list) and "thinking" not in capabilities:
+            marks = ("[THINK]", "[/THINK]") if "[THINK]" in str(info.get("template") or "") else ("<think>", "</think>")
+        self._marks_cache[model] = marks
+        return marks
+
+    async def _with_thinking(self, model: str, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not any(m.get("thinking") for m in messages) or not (marks := await self._thinking_marks(model)):
+            return messages
+        start, end = marks
+        out = []
+        for m in messages:
+            if thinking := m.get("thinking"):
+                m = {k: v for k, v in m.items() if k != "thinking"}
+                m["content"] = f"{start}{thinking.replace(start, '').replace(end, '')}{end}{m.get('content') or ''}"
+            out.append(m)
+        return out
 
     async def list_models(self, include_context: bool = True) -> list[OllamaModelInfo]:
         resp = await self._client().get(f"{self.base_url}/api/tags")
@@ -319,7 +353,7 @@ class OllamaClient:
         """Stream a chat completion (with optional native tool calling) from Ollama."""
         payload: dict[str, Any] = {
             "model": model,
-            "messages": messages,
+            "messages": await self._with_thinking(model, messages),
             "stream": True,
             "keep_alive": _keep_alive_value(keep_alive),
             "options": {
