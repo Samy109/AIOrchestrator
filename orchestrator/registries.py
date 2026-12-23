@@ -84,19 +84,34 @@ def _summary(name: str, versions: list[str], first: Optional[datetime], updated:
     return "\n".join(lines)
 
 
+def _maven_base(group: str, artifact: str) -> str:
+    return f"https://repo1.maven.org/maven2/{group.replace('.', '/')}/{artifact}"
+
+
 async def _maven(http: httpx.AsyncClient, name: str) -> str:
-    m = re.fullmatch(r"([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*):([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)", name)
-    if not m or len(name) > 200:
-        raise LookupFailed("Maven names look like 'org.junit.jupiter:junit-jupiter'.")
-    base = f"https://repo1.maven.org/maven2/{m.group(1).replace('.', '/')}/{m.group(2)}"
-    text = (await _get(http, f"{base}/maven-metadata.xml", name)).decode("utf-8", errors="replace")
+    parts = name.split(":")
+    if len(name) > 200 or len(parts) not in (2, 3) or not all(re.fullmatch(r"[\w-]+(?:\.[\w-]+)*", p, re.ASCII) for p in parts):
+        raise LookupFailed(f"'{name[:80]}' is not a Maven name. Write it as group:artifact, e.g. 'org.junit.jupiter:junit-jupiter'.")
+    if len(parts) == 3 and _VERSION_RE.fullmatch(parts[2]):
+        parts.pop()  # group:artifact:version
+    if len(parts) == 3:  # A group split in two, e.g. org.knowm:xchart:xchart
+        parts = [f"{parts[0]}.{parts[1]}", parts[2]]
+    group, artifact = parts
+    name, base = f"{group}:{artifact}", _maven_base(group, artifact)
+    try:
+        text = (await _get(http, f"{base}/maven-metadata.xml", name)).decode("utf-8", errors="replace")
+    except LookupFailed as exc:
+        # Many projects repeat the artifact in the group. Staying inside the same group keeps the publisher the same.
+        if (await http.head(f"{_maven_base(f'{group}.{artifact}', artifact)}/maven-metadata.xml")).status_code == 200:
+            raise LookupFailed(f"'{name}' does not exist, but '{group}.{artifact}:{artifact}' does. Look that one up.") from exc
+        raise
     versions = sorted(
         {v for v in re.findall(r"<version>([^<]{1,60})</version>", text) if _VERSION_RE.fullmatch(v)}, key=_version_key
     )
     stamp = re.search(r"<lastUpdated>(\d{4})(\d\d)(\d\d)", text)
     first = None
     if versions:
-        head = await http.head(f"{base}/{versions[0]}/{m.group(2)}-{versions[0]}.pom")
+        head = await http.head(f"{base}/{versions[0]}/{artifact}-{versions[0]}.pom")
         if head.status_code == 200 and "last-modified" in head.headers:
             try:
                 first = parsedate_to_datetime(head.headers["last-modified"])

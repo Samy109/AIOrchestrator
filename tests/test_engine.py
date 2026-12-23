@@ -9,9 +9,10 @@ from unittest import mock
 
 from orchestrator import agent, storage
 from orchestrator.engine import OrchestratorEngine
-from orchestrator.models import OrchestratorConfig, RunState, RunStatus, TaskStatus
+from orchestrator.models import AgentRole, OrchestratorConfig, RunState, RunStatus, TaskStatus
 from orchestrator.ollama_client import OllamaClient
 from orchestrator.reference import Docset
+from orchestrator.tool_executor import ToolExecutor
 from orchestrator.workspace import WorkspaceManager
 
 from .fake_ollama import FakeOllama, call, text
@@ -223,6 +224,32 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertCompleted(eng)
         self.assertEqual(eng.state.plan.tasks[0].current_files[0].content, "x = 2\n")
         self.assertEqual(list(self.project.iterdir()), [])
+
+    async def test_failing_check_clears_only_when_it_should(self):
+        async def ignore(*_):
+            pass
+
+        def executor():
+            return ToolExecutor(
+                role=AgentRole.ENGINEER, required_tool="submit_task_deliverable", workspace=WorkspaceManager(),
+                config=OrchestratorConfig(), num_ctx=16384, note=ignore, emit=ignore, cancel_event=asyncio.Event(), cycle=1,
+            )  # fmt: skip
+
+        unresolved, no_tests = "[ERROR] Could not resolve dependencies", "[INFO] Tests run: 0\nBUILD SUCCESS"
+        ex = executor()  # Nothing to test yet: the build broke, then passed
+        await ex._assess("mvn test", unresolved, True)
+        self.assertEqual(ex.failing_check, "mvn test")
+        await ex._assess("mvn compile", "BUILD SUCCESS", False)
+        self.assertEqual(ex.failing_check, "mvn test")
+        await ex._assess("mvn test", no_tests, False)
+        self.assertEqual(ex.failing_check, "")
+
+        ex = executor()  # Real tests failed, so running none of them proves nothing
+        await ex._assess("mvn test", "Tests run: 5, Failures: 1", True)
+        await ex._assess("mvn test -Dtest=None", no_tests, False)
+        self.assertEqual(ex.failing_check, "mvn test")
+        await ex._assess("mvn test", "Tests run: 5, Failures: 0", False)
+        self.assertEqual(ex.failing_check, "")
 
     async def test_outside_text_stays_with_the_isolated_reader(self):
         script = [

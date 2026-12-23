@@ -202,10 +202,9 @@ class SafetyTests(unittest.TestCase):
         env = {"PATH": "x", "OLLAMA_API_KEY": "s", "GITHUB_TOKEN": "s", "AWS_SECRET_ACCESS_KEY": "s", "JAVA_HOME": "j"}
         self.assertEqual(set(safety.without_secrets(env)), {"PATH", "JAVA_HOME"})
 
-    def test_guarded_workspace_enforces_the_rules(self):
+    def test_workspace_enforces_the_rules(self):
         with tempfile.TemporaryDirectory() as folder:
             ws = WorkspaceManager(folder)
-            ws.guarded = True
             with self.assertRaises(ValueError):
                 ws.write_text(".npmrc", "registry=http://example.com")
             ws.write_text("package.json", "{}")

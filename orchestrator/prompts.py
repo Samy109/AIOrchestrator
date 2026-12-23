@@ -111,10 +111,10 @@ Guidelines:
 - You MUST finish by calling `submit_design_review` using native tool calling."""
 
 
-GUARDED_COMMANDS = """
+COMMAND_RULES = """
 
-## Command Rules For This Run
-`run_command` accepts local build, test and project-file commands only. PowerShell, inline code (`python -c`), command grouping with parentheses, downloads and paths outside the project are refused, so do not try variants of a refused command. Use `read_file`, `search_in_files` and `edit_file` to inspect and change files."""
+## Command Rules
+`run_command` accepts local build, test and project-file commands only. PowerShell, inline code (`python -c`), command grouping with parentheses, downloads and paths outside the project are refused, so do not try variants of a refused command. Never fetch web pages with a command or script: that text is unchecked. Use `read_file`, `search_in_files` and `edit_file` to inspect and change files."""
 
 
 def lookup_section(packages: bool, research: bool) -> str:

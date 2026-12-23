@@ -189,7 +189,6 @@ class OrchestratorEngine:
         self._background: set[asyncio.Task[Any]] = set()
         self._run_start_time = 0.0
         self._last_tps_sample = 0.0
-        self._search_key = ""
 
     # ── Events ───────────────────────────────────────────────────────────────
 
@@ -232,25 +231,18 @@ class OrchestratorEngine:
     # ── Lookups ──────────────────────────────────────────────────────────────
 
     def researcher(self, read: Reader) -> Researcher:
-        self._set_guard()  # A key or documentation may have been added since the run started
         return Researcher(
             read,
             self.note,
             self.library,
             online=self.config.online_lookups,
-            search_key=self._search_key,
+            search_key=load_key() if self.config.online_lookups else "",
             user_text=self._user_text(),
             log=lambda question, sources: self.state.lookups.append(LookupRecord(question=question, sources=sources)),
         )
 
     def _user_text(self) -> str:
         return "\n".join([self.state.prompt, *self.state.guidance, *self._pending_guidance])
-
-    def _set_guard(self) -> None:
-        """Strict command and file rules apply to every role as soon as outside text can reach any of them."""
-        self._search_key = load_key() if self.config.online_lookups else ""
-        self.workspace.guarded = bool(self._search_key or self.state.lookups or self.library.installed())
-        self.workspace.user_text = self._user_text()
 
     # ── Run control ──────────────────────────────────────────────────────────
 
@@ -381,7 +373,7 @@ class OrchestratorEngine:
         self._last_tps_sample = 0.0
 
         self.workspace.write_enabled = self.config.write_files_to_disk
-        self._set_guard()
+        self.workspace.user_text = self._user_text()
         if not self.workspace.persist and self.state.plan:
             # In-memory runs have no files on disk, so restore them from the saved deliverables
             for task in self.state.plan.tasks:

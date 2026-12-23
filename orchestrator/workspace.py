@@ -426,8 +426,7 @@ class WorkspaceManager:
     every read sees them, so agents behave the same either way."""
 
     def __init__(self, root_folder: str = "") -> None:
-        self.guarded = False  # Strict rules for runs whose agents may see outside text
-        self.user_text = ""  # What the user asked for by name is exempt from some of them
+        self.user_text = ""  # What the user asked for by name is exempt from some safety rules
         self.root: Optional[Path] = Path(root_folder).resolve() if root_folder else None
         self.write_enabled = True
         self.staged: dict[str, str] = {}
@@ -486,8 +485,6 @@ class WorkspaceManager:
         return clean
 
     def _check_write(self, rel: str, content: str) -> None:
-        if not self.guarded:
-            return
         try:
             previous = self.load_text(rel).text
         except (OSError, ValueError):
@@ -761,7 +758,7 @@ class WorkspaceManager:
             raise ValueError("Empty command.")
         if reason := blocked_reason(cmd, self.root):
             raise ValueError(f"Blocked {reason}. Only run commands that work inside the project folder.")
-        if self.guarded and (reason := command_problem(cmd, self.root, self.user_text)):
+        if reason := command_problem(cmd, self.root, self.user_text):
             raise ValueError(f"Blocked: {reason}.")
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("Run stopped by user")

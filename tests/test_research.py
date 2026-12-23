@@ -147,6 +147,19 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("latest stable version is 2.0", out)
         self.assertNotIn("Ignore", out)
 
+    async def test_misformatted_maven_names_are_corrected(self):
+        xml = "<metadata><version>4.0.3</version><version>4.0.4</version><version>4.0.2</version></metadata>"
+
+        def serve(request):
+            return httpx.Response(200, text=xml) if "/org/demo/chart/chart/" in request.url.path else httpx.Response(404)
+
+        r = self.make(handler=serve)
+        for name in ("org.demo.chart:chart", "org.demo.chart:chart:4.0.4", "org.demo:chart:chart"):
+            with self.subTest(name=name):
+                self.assertIn("org.demo.chart:chart: latest stable version is 4.0.4", await r.package("maven", name))
+        with self.assertRaisesRegex(LookupFailed, "'org.demo.chart:chart' does"):
+            await r.package("maven", "org.demo:chart")
+
     async def test_registry_names_and_redirects(self):
         moved = lambda _: httpx.Response(302, headers={"location": "https://bad.example.com"})  # noqa: E731
         for registry, name in (("npm", "../../x"), ("maven", "a/../b:c"), ("pypi", "x?y=1"), ("other", "x"), ("npm", "react")):

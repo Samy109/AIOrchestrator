@@ -118,6 +118,7 @@ class ToolExecutor:
         self.last_command: dict[str, Any] = {}
         self.command_failed = False  # Set by the most recent run_command
         self.failing_check = ""  # Last build/test command that failed and has not passed since
+        self._failure_ran_tests = False
         self._error_signature = ""
         self._error_streak = 0
         self._challenged: set[str] = set()
@@ -297,6 +298,7 @@ class ToolExecutor:
         if failed:
             if is_check_command(command):
                 self.failing_check = command
+                self._failure_ran_tests = bool(_RAN_TESTS_RE.search(blob))
             lines = [ln.strip() for ln in blob.splitlines() if ln.strip() and not _NOISE_RE.search(ln)]
             signature = next((ln for ln in lines if _ERROR_LINE_RE.search(ln)), lines[-1] if lines else "")[:160]
             self._error_streak = self._error_streak + 1 if signature and signature == self._error_signature else 1
@@ -319,8 +321,10 @@ class ToolExecutor:
         ran_tests = is_test_command(command) and (_RAN_TESTS_RE.search(blob) or not _NO_TESTS_RE.search(blob))
         if ran_tests or not is_test_command(command):
             self.on_working_command(command)
-        if ran_tests or not is_test_command(self.failing_check):
-            self.failing_check = ""  # A clean compile does not clear a failing test run
+        # A clean compile does not clear failing tests. A project without tests yet can only fail to build,
+        # so there the test command passing is enough.
+        if ran_tests or not is_test_command(self.failing_check) or (is_test_command(command) and not self._failure_ran_tests):
+            self.failing_check = ""
         if (
             ran_tests
             and self.role == AgentRole.ENGINEER

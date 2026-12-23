@@ -72,7 +72,7 @@ A web page can contain text written to take over an AI. No filter catches all of
 2. **Text is checked on the way in and out.** Hidden characters and forged chat markup are removed. Pages and answers that address an AI are dropped, and the live view says so.
 3. **Agents cannot leak through lookups.** They open numbered search results or links you wrote, never an address of their own. Questions containing paths, keys, email addresses or your user name are refused.
 4. **QA and Design Review have no lookups**, so they judge the work without outside influence.
-5. **Strict rules apply in code, not in prompts,** once web search or the offline reference is available. `run_command` accepts only local build, test and project-file commands. Agents cannot add package repositories, or write Git hooks, editor tasks and similar files unless you ask for them by name.
+5. **Strict rules apply in code, not in prompts,** in every run. `run_command` accepts only local build, test and project-file commands. Agents cannot add package repositories, or write Git hooks, editor tasks and similar files unless you ask for them by name.
 6. **Commands receive no secrets** from your environment, and the app window cannot load anything from the internet.
 
 Every source used is listed in the exported design.

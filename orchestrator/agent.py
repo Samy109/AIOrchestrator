@@ -20,7 +20,7 @@ from .ollama_client import (
     ToolCallStreamError,
     ToolsNotSupportedError,
 )
-from .prompts import GUARDED_COMMANDS, append_host_environment, lookup_section
+from .prompts import COMMAND_RULES, append_host_environment, lookup_section
 from .text_tools import recover_tool_calls
 from .tool_executor import ToolExecutor
 from .research import ANSWER_FORM, Researcher
@@ -86,8 +86,8 @@ class AgentStep:
             extra += RESEARCH_TOOLS if researcher.can_research else []
             self.tools = self.tools[:-1] + extra + self.tools[-1:]
             self.system_prompt += lookup_section(researcher.online, researcher.can_research)
-        if can_run and engine.workspace.guarded:
-            self.system_prompt += GUARDED_COMMANDS
+        if can_run:
+            self.system_prompt += COMMAND_RULES
         self.executor = ToolExecutor(
             role=role,
             required_tool=self.required_tool,
