@@ -43,7 +43,7 @@ def save_key(key: str) -> None:
         _file().unlink(missing_ok=True)
         return
     if not can_save():
-        raise OSError("Set the OLLAMA_API_KEY environment variable instead: saving a key needs Windows.")
+        raise OSError("Set the TAVILY_API_KEY or OLLAMA_API_KEY environment variable instead: saving a key needs Windows.")
     storage.DATA_DIR.mkdir(parents=True, exist_ok=True)
     _file().write_bytes(_dpapi(key.strip().encode("utf-8"), protect=True))
 
@@ -54,4 +54,4 @@ def load_key() -> str:
             return _dpapi(_file().read_bytes(), protect=False).decode("utf-8")
         except (OSError, ValueError):
             return ""  # Copied from another account or computer
-    return os.environ.get("OLLAMA_API_KEY", "").strip()
+    return (os.environ.get("TAVILY_API_KEY") or os.environ.get("OLLAMA_API_KEY") or "").strip()

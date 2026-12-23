@@ -9,9 +9,11 @@ from nicegui import ui
 
 from orchestrator.models import OrchestratorConfig
 from orchestrator.reference import BOOK_TYPES, Docset, ReferenceLibrary, download_docset, fetch_catalog
+from orchestrator.registries import LookupFailed
+from orchestrator.research import WebSearch
 from orchestrator.secret_store import can_save, load_key, save_key
 
-KEY_PAGE = "https://ollama.com/settings/keys"
+KEY_PAGE = "https://app.tavily.com"
 # Newest version of each, chosen with "Pick common ones"
 COMMON = (
     "openjdk python javascript typescript node html css dom react vue kotlin rust go c cpp dotnet php ruby "
@@ -40,7 +42,7 @@ class LookupSettings:
             self.online_switch = ui.switch("Look things up online", value=config.online_lookups)
             with ui.row().classes("w-full items-center gap-2 no-wrap"):
                 self.key_input = (
-                    ui.input(label="Ollama key for web search", password=True)
+                    ui.input(label="Web search key (Tavily or Ollama)", password=True)
                     .classes("flex-1 font-mono")
                     .props('outlined dense autocomplete="off"')
                 )
@@ -75,9 +77,10 @@ class LookupSettings:
         saved = bool(load_key())
         self.remove_button.set_visibility(saved and can_save())
         self.key_status.text = (
-            "A key is saved. Type a new one to replace it."
+            f"A {WebSearch(load_key()).name} key is saved. Type a new one to replace it."
             if saved
-            else "Without a key, agents can still check package versions and use the offline reference."
+            else "Tavily gives 1,000 free searches a month. Ollama needs paid credits. Without a key, agents can still "
+            "check package versions and use the offline reference."
         )
         self._show_installed()
         for button in (self.common_button, self.download_button):
@@ -100,6 +103,15 @@ class LookupSettings:
                 save_key(key)
             except OSError as exc:
                 return f"The key was not saved: {exc}"
+        return ""
+
+    @staticmethod
+    async def check_key() -> str:
+        """Run one search with the saved key. Returns the problem, or ''."""
+        try:
+            await WebSearch(load_key()).search("programming language documentation")
+        except LookupFailed as exc:
+            return str(exc)
         return ""
 
     def _remove_key(self) -> None:

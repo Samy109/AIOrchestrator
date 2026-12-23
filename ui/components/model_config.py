@@ -280,7 +280,7 @@ class ModelConfigDialog:
     def _native_max(info: OllamaModelInfo | None) -> str:
         return f"Model supports up to {info.context_length:,}" if info and info.context_length else ""
 
-    def _save(self) -> None:
+    async def _save(self) -> None:
         self.ollama.set_base_url(self.url_input.value or "")
         self.config.ollama_url = self.ollama.base_url
         self.config.max_qa_loops = max(1, int(self.max_qa_input.value or 5))
@@ -314,6 +314,7 @@ class ModelConfigDialog:
             if role in self._role_prompt_inputs:
                 rc.system_prompt_override = str(self._role_prompt_inputs[role].value or "")
 
+        new_key = bool((self.lookups.key_input.value or "").strip())
         problem = self.lookups.save()
         save_config(self.config)
         self.on_saved()
@@ -329,3 +330,8 @@ class ModelConfigDialog:
                 multi_line=True,
                 timeout=10_000,
             )
+        if new_key and not problem and self.config.online_lookups:
+            if refused := await self.lookups.check_key():
+                ui.notify(f"Web search does not work yet. {refused}", type="negative", multi_line=True, timeout=10_000)
+            else:
+                ui.notify("Web search is working", type="positive")

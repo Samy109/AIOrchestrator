@@ -59,10 +59,10 @@ Everything is under *Settings > Lookups*, and one switch turns off all online ac
 | Source | Needs | What agents get |
 | --- | --- | --- |
 | Package versions (Maven Central, npm, PyPI) | Nothing | Version numbers and dates only, with a warning for very new packages |
-| Web search and pages | A free [Ollama key](https://ollama.com/settings/keys) | A short answer written by the isolated reader |
+| Web search and pages | A [Tavily key](https://app.tavily.com) (1,000 free searches a month) or an [Ollama key](https://ollama.com/settings/keys) with paid credits | A short answer written by the isolated reader |
 | Offline docs ([DevDocs](https://devdocs.io)) and your own books | A download, or files in the books folder | The same |
 
-Questions go to Ollama's search service. The key is encrypted for your Windows account and never written to `config.json`.
+Questions go to the search service your key belongs to. The key is encrypted for your Windows account and never written to `config.json`.
 
 ### How prompt injection is contained
 

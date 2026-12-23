@@ -19,8 +19,6 @@ from .reference import ReferenceLibrary, split_passages, terms
 from .registries import REGISTRIES, LookupFailed
 from .safety import clean_text, is_public_url, looks_injected, question_problem, source_label, strip_links
 
-SEARCH_URL = "https://ollama.com/api/web_search"
-FETCH_URL = "https://ollama.com/api/web_fetch"
 MAX_LOOKUPS_PER_STEP = 20
 _SOURCE_CHARS = 6_000
 _PAGE_CHARS = 24_000
@@ -55,6 +53,67 @@ _UNSAFE_CODE_RE = re.compile(
     r"|\b(?:npm|pnpm|yarn|pip3?|npx)\b[^\n]*(?:git\+|\[link removed\])",
     re.IGNORECASE,
 )
+
+
+
+class SearchRefused(LookupFailed):
+    """The service will not accept this key, so asking again is pointless."""
+
+
+class WebSearch:
+    """A web search account. The key's own prefix says which service it belongs to."""
+
+    def __init__(self, key: str, transport: Optional[httpx.AsyncBaseTransport] = None) -> None:
+        self.key = key
+        self.tavily = key.startswith("tvly-")
+        self.name = "Tavily" if self.tavily else "Ollama"
+        self._transport = transport
+
+    async def search(self, question: str) -> list[tuple[str, str]]:
+        """(address, text) of each result."""
+        if self.tavily:
+            body = {"query": question, "max_results": 6, "search_depth": "basic", "include_raw_content": "markdown"}
+            data = await self._post("https://api.tavily.com/search", body)
+        else:
+            data = await self._post("https://ollama.com/api/web_search", {"query": question, "max_results": 6})
+        return [(url, text) for url, text in self._results(data) if is_public_url(url)]
+
+    async def page(self, url: str) -> str:
+        if self.tavily:
+            found = self._results(await self._post("https://api.tavily.com/extract", {"urls": [url]}))
+            return found[0][1] if found else ""
+        return str((await self._post("https://ollama.com/api/web_fetch", {"url": url})).get("content") or "")
+
+    @staticmethod
+    def _results(data: dict[str, Any]) -> list[tuple[str, str]]:
+        results = data.get("results")
+        return [
+            (r["url"], str(r.get("raw_content") or r.get("content") or ""))
+            for r in (results if isinstance(results, list) else [])
+            if isinstance(r, dict) and isinstance(r.get("url"), str)
+        ]
+
+    async def _post(self, url: str, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            # Redirects stay off, so the key only ever goes to the service it belongs to
+            async with httpx.AsyncClient(timeout=20.0, follow_redirects=False, transport=self._transport) as http:
+                resp = await http.post(url, json=body, headers={"Authorization": f"Bearer {self.key}"})
+        except (httpx.HTTPError, ValueError) as exc:
+            raise LookupFailed(f"{self.name} web search could not be reached ({type(exc).__name__}).") from exc
+        if resp.status_code in (401, 403):
+            raise SearchRefused(f"{self.name} did not accept the web search key.")
+        if resp.status_code in (402, 432, 433):
+            raise SearchRefused(f"{self.name} has no web search credits left on this account.")
+        if resp.status_code == 429:
+            raise LookupFailed(f"{self.name} is limiting web searches right now.")
+        if resp.status_code != 200:
+            raise LookupFailed(f"{self.name} web search answered with status {resp.status_code}.")
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+        return data if isinstance(data, dict) else {}
+
 
 Reader = Callable[[list[dict[str, Any]]], Awaitable[str]]
 Note = Callable[[str], Awaitable[None]]
@@ -100,7 +159,8 @@ class Researcher:
     ) -> None:
         self._read, self._note, self._library, self._log = read, note, library, log
         self.online = online
-        self._key = search_key if online else ""
+        self._web = WebSearch(search_key, transport) if online and search_key else None
+        self._web_problem = "web search is not set up"
         self._transport = transport
         self._sources: dict[str, Source] = {}
         self._used = 0
@@ -108,7 +168,7 @@ class Researcher:
 
     @property
     def can_research(self) -> bool:
-        return bool(self._key) or bool(self._library.installed())
+        return bool(self._web) or bool(self._library.installed())
 
     def _http(self) -> httpx.AsyncClient:
         # Redirects stay off: every request goes to one of a few fixed hosts and nowhere else
@@ -151,17 +211,16 @@ class Researcher:
         offline = [Source("your books" if p.docset == "my-books" else f"{p.docset} docs", p.body, title=p.title, docset=p.docset) for p in passages]
         if reply := await self._answer(question, offline, "the offline reference"):
             return reply
-        if not self._key:
+        try:
+            found = await self._web.search(question) if self._web else None
+        except SearchRefused as exc:
+            self._web, self._web_problem, found = None, f"web search is unavailable: {exc}", None
+        if found is None:
             raise LookupFailed(
-                "The offline reference has no answer to that, and web search is not set up. "
+                f"The offline reference has no answer to that, and {self._web_problem.rstrip('.')}. "
                 "Continue with what you know, and verify by compiling."
             )
-        results = (await self._post(SEARCH_URL, {"query": question, "max_results": 6})).get("results")
-        web = [
-            Source(source_label(r["url"]), str(r.get("content") or ""), url=r["url"])
-            for r in (results if isinstance(results, list) else [])
-            if isinstance(r, dict) and isinstance(r.get("url"), str) and is_public_url(r["url"])
-        ]
+        web = [Source(source_label(url), text, url=url) for url, text in found]
         if reply := await self._answer(question, web, "the web"):
             return reply
         raise LookupFailed("No reliable answer was found. Rephrase it once, or continue and verify by compiling.")
@@ -176,32 +235,14 @@ class Researcher:
             raise LookupFailed("Unknown source. Use an id such as S1 from an earlier research answer. Other addresses cannot be opened.")
         if known.docset:
             text = await asyncio.to_thread(self._library.page, known.title, known.docset)
-        elif self._key:
-            text = str((await self._post(FETCH_URL, {"url": known.url})).get("content") or "")
+        elif self._web:
+            text = await self._web.page(known.url)
         else:
             raise LookupFailed("Opening web pages needs web search to be set up in Settings.")
         page = Source(known.label, text, known.url, known.title, known.docset)
         if reply := await self._answer(question, [page], "that page", _PAGE_CHARS):
             return reply
         raise LookupFailed("That source does not answer the question.")
-
-    async def _post(self, url: str, body: dict[str, Any]) -> dict[str, Any]:
-        try:
-            async with self._http() as http:
-                resp = await http.post(url, json=body, headers={"Authorization": f"Bearer {self._key}"})
-        except httpx.HTTPError as exc:
-            raise LookupFailed(f"The web search service could not be reached ({type(exc).__name__}).") from exc
-        if resp.status_code in (401, 403):
-            raise LookupFailed("The web search key was not accepted. The user can replace it in Settings.")
-        if resp.status_code == 429:
-            raise LookupFailed("The web search limit was reached. Continue with what you know.")
-        if resp.status_code != 200:
-            raise LookupFailed(f"The web search service answered with status {resp.status_code}.")
-        try:
-            data = resp.json()
-        except ValueError:
-            data = None
-        return data if isinstance(data, dict) else {}
 
     async def _answer(self, question: str, sources: list[Source], where: str, limit: int = _SOURCE_CHARS) -> str:
         """Have the isolated reader answer from sources. '' when they do not, or when anything looks wrong."""
