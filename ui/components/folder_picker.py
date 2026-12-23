@@ -52,28 +52,26 @@ class FolderPickerDialog:
     def _build(self) -> None:
         with self.dialog, ui.card().classes("w-[680px] max-w-[95vw] studio-card p-5"):
             with ui.row().classes("w-full items-center justify-between mb-3"):
-                with ui.row().classes("items-center gap-2"):
-                    ui.icon("folder_open", size="22px").classes("text-cyan-400")
-                    ui.label("Select or Create Project Folder").classes("text-lg font-semibold")
+                ui.label("Project folder").classes("text-lg font-semibold")
                 ui.button(icon="close", on_click=self.dialog.close).props("flat round dense")
 
             ui.label(
-                "Generated code, docs, and DESIGN_OVERVIEW.md will be written safely inside this folder."
+                "Your team writes its code, docs, and DESIGN_OVERVIEW.md inside this folder."
             ).classes("text-xs text-studio-muted mb-3")
 
             # Direct path bar
             with ui.row().classes("w-full items-center gap-2 mb-3"):
                 self.path_input = (
-                    ui.input(label="Folder Path", value=str(self.current_dir))
+                    ui.input(label="Folder path", value=str(self.current_dir))
                     .classes("flex-1 font-mono text-xs")
                     .props("outlined dense")
                 )
                 ui.button("Go", icon="arrow_forward", on_click=self._go_to_typed_path).props(
                     "outline dense"
                 )
-                ui.button("OS Picker", icon="desktop_windows", on_click=self._open_os_picker).props(
+                ui.button("Browse", icon="desktop_windows", on_click=self._open_os_picker).props(
                     "outline dense color=primary"
-                ).tooltip("Open native Windows folder dialog")
+                ).tooltip("Open the Windows folder dialog")
 
             # Drives & Up button
             with ui.row().classes("w-full items-center gap-1.5 flex-wrap mb-2"):
@@ -82,7 +80,7 @@ class FolderPickerDialog:
                     ui.button(
                         drv,
                         on_click=lambda d=drv: self._navigate(Path(d)),
-                    ).props("flat dense size=sm").classes("font-mono text-xs")
+                    ).props("flat dense size=sm").classes("px-1.5")
 
             # Create new folder row
             with ui.row().classes("w-full items-center gap-2 mb-3"):
@@ -92,13 +90,13 @@ class FolderPickerDialog:
                     .props("outlined dense")
                 )
                 ui.button(
-                    "Create Folder",
+                    "Create folder",
                     icon="create_new_folder",
                     on_click=self._create_new_folder,
-                ).props("color=primary dense")
+                ).props("outline")
 
             # Directory listing
-            with ui.scroll_area().classes("w-full h-60 studio-card-elevated p-2 mb-3"):
+            with ui.element("div").classes("studio-scroll w-full h-60 studio-card-elevated p-2 mb-3"):
                 self.dir_list_container = ui.column().classes("w-full gap-1")
 
             # Recent folders
@@ -108,10 +106,10 @@ class FolderPickerDialog:
             with ui.row().classes("w-full items-center justify-end gap-2"):
                 ui.button("Cancel", on_click=self.dialog.close).props("flat")
                 ui.button(
-                    "Use This Folder",
+                    "Use this folder",
                     icon="check",
                     on_click=self._confirm_selection,
-                ).props("color=positive")
+                ).props("color=primary unelevated")
 
     def open(self) -> None:
         if self.workspace.root and self.workspace.root.exists():
@@ -139,7 +137,7 @@ class FolderPickerDialog:
                 if result and len(result) > 0:
                     self._navigate(Path(result[0]))
             else:
-                ui.notify("Native OS picker is only available in desktop window mode.", type="info")
+                ui.notify("The Windows folder dialog only works in the desktop app.", type="info")
         except Exception as exc:
             ui.notify(f"Could not open OS folder dialog: {exc}", type="warning")
 
@@ -167,7 +165,7 @@ class FolderPickerDialog:
             created = self.workspace.create_subfolder(str(self.current_dir), name)
             self.new_folder_input.value = ""
             self._navigate(created)
-            ui.notify(f"Created & opened: {created.name}", type="positive")
+            ui.notify(f"Created {created.name}", type="positive")
         except Exception as exc:
             ui.notify(str(exc), type="negative")
 
@@ -196,26 +194,26 @@ class FolderPickerDialog:
                     key=lambda p: p.name.lower(),
                 )
             except OSError as exc:
-                ui.label(f"Cannot read this directory: {exc.strerror or exc}").classes("text-xs text-rose-400 p-2")
+                ui.label(f"Cannot read this directory: {exc.strerror or exc}").classes("text-xs text-studio-bad p-2")
                 subdirs = []
 
             if not subdirs:
-                ui.label("No subfolders here — you can create a new folder above or select this folder.").classes(
+                ui.label("No subfolders here. Create one above, or use this folder.").classes(
                     "text-xs text-studio-muted p-2"
                 )
             for d in subdirs[:120]:
                 with ui.row().classes(
-                    "w-full items-center justify-between px-2 py-1.5 rounded-lg cursor-pointer hover:bg-white/5"
+                    "w-full items-center justify-between px-2 py-1.5 studio-row"
                 ).on("click", lambda _, path=d: self._navigate(path)):
                     with ui.row().classes("items-center gap-2"):
-                        ui.icon("folder", size="18px").classes("text-amber-400")
+                        ui.icon("folder", size="18px").classes("text-studio-muted")
                         ui.label(d.name).classes("text-sm")
                     ui.icon("chevron_right", size="16px").classes("text-studio-muted")
 
         self.recents_container.clear()
         if self.config.recent_folders:
             with self.recents_container:
-                ui.label("Recent Project Folders").classes("text-xs font-semibold text-studio-muted")
+                ui.label("Recent folders").classes("studio-heading")
                 with ui.row().classes("w-full gap-1.5 flex-wrap"):
                     for rf in self.config.recent_folders[:5]:
                         p = Path(rf)
@@ -223,4 +221,4 @@ class FolderPickerDialog:
                             p.name or rf,
                             icon="history",
                             on_click=lambda path=p: self._navigate(path),
-                        ).props("flat dense size=sm no-caps").tooltip(rf)
+                        ).props("flat dense size=sm").tooltip(rf)

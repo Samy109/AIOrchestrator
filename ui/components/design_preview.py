@@ -19,28 +19,28 @@ class DesignPreviewPanel:
 
         with ui.column().classes("w-full gap-3"):
             with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
-                ui.label("Complete Assembled Design").classes("text-sm font-semibold")
+                ui.label("Assembled design").classes("text-sm font-semibold")
                 with ui.row().classes("items-center gap-2"):
                     ui.button("Copy Markdown", icon="content_copy", on_click=self._copy_md).props(
-                        "outline dense size=sm"
+                        "outline size=sm padding='5px 10px'"
                     )
                     ui.button("Export .md", icon="download", on_click=self._download_md).props(
-                        "outline dense size=sm"
+                        "outline size=sm padding='5px 10px'"
                     )
                     ui.button("Export .json", icon="data_object", on_click=self._download_json).props(
-                        "outline dense size=sm"
+                        "outline size=sm padding='5px 10px'"
                     )
 
-            with ui.scroll_area().classes("w-full studio-card-elevated p-5").style("height: 540px;"):
+            with ui.element("div").classes("studio-scroll w-full studio-card-elevated p-5").style("height: clamp(420px, 60vh, 900px);"):
                 self.md_view = ui.markdown("_No design generated yet._").classes("studio-markdown w-full")
 
     def update(self, state: RunState) -> None:
         self._state = state
-        self.md_view.content = build_assembled_markdown(state)
+        self.md_view.content = build_assembled_markdown(state, with_code=False)  # Code is in Files and exports
 
     def _copy_md(self) -> None:
         ui.run_javascript(f"navigator.clipboard.writeText({json.dumps(build_assembled_markdown(self._state))});")
-        ui.notify("Copied assembled Markdown to clipboard!", type="positive")
+        ui.notify("Copied the design as Markdown", type="positive")
 
     async def _save_file(self, content: str, default_name: str, file_types: tuple[str, ...]) -> None:
         try:

@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Optional
-from pydantic import BaseModel, Field
+from typing import Any, Optional
+from pydantic import BaseModel, Field, model_validator
 
 
 def utc_now_iso() -> str:
@@ -21,38 +21,26 @@ class AgentRole(str, Enum):
 ROLE_META: dict[AgentRole, dict[str, str]] = {
     AgentRole.DIRECTOR: {
         "label": "Team Director",
-        "short": "Director",
         "description": "Writes & revises the overarching design plan and task breakdown",
-        "color": "#8b5cf6",
-        "bg_soft": "rgba(139, 92, 246, 0.14)",
-        "border": "rgba(139, 92, 246, 0.45)",
+        "color": "var(--role-director)",
         "icon": "architecture",
     },
     AgentRole.ENGINEER: {
         "label": "Lead Engineer",
-        "short": "Engineer",
         "description": "Implements each task thoroughly and writes deliverables & project files",
-        "color": "#06b6d4",
-        "bg_soft": "rgba(6, 182, 212, 0.14)",
-        "border": "rgba(6, 182, 212, 0.45)",
+        "color": "var(--role-engineer)",
         "icon": "code",
     },
     AgentRole.QA: {
         "label": "QA Specialist",
-        "short": "QA",
         "description": "Audits each task against acceptance criteria with PASS / FAIL feedback",
-        "color": "#f59e0b",
-        "bg_soft": "rgba(245, 158, 11, 0.14)",
-        "border": "rgba(245, 158, 11, 0.45)",
+        "color": "var(--role-qa)",
         "icon": "verified",
     },
     AgentRole.REVIEW: {
         "label": "Design Review",
-        "short": "Review",
         "description": "Meticulously validates the complete assembled design end-to-end",
-        "color": "#f43f5e",
-        "bg_soft": "rgba(244, 63, 94, 0.14)",
-        "border": "rgba(244, 63, 94, 0.45)",
+        "color": "var(--role-review)",
         "icon": "workspace_premium",
     },
 }
@@ -67,6 +55,9 @@ CONTEXT_PRESETS: list[tuple[str, int]] = [
     ("128K", 131072),
     ("256K", 262144),
 ]
+
+
+THEMES = ("system", "light", "dark")
 
 
 THINK_OPTIONS: dict[str, str] = {
@@ -131,10 +122,20 @@ class OrchestratorConfig(BaseModel):
     command_timeout_sec: int = 120
     audio_enabled: bool = True
     audio_volume: float = 0.35
-    dark_mode: bool = True
+    theme: str = "system"  # "system", "light" or "dark"
     last_project_folder: str = ""
     recent_folders: list[str] = Field(default_factory=list)
     roles: dict[AgentRole, RoleConfig] = Field(default_factory=default_role_configs)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_theme(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            if "theme" not in data and "dark_mode" in data:
+                data = {**data, "theme": "dark" if data["dark_mode"] else "light"}
+            elif data.get("theme", "system") not in THEMES:
+                data = {**data, "theme": "system"}
+        return data
 
     def context_reload_models(self) -> list[str]:
         """Models shared by roles with different num_ctx, which Ollama must reload at every handoff."""

@@ -31,7 +31,7 @@ Guidelines:
   - Only name a dependency (e.g. a DAO to construct) if the task really uses it.
   - Exact formats where they matter: headers, line endings, message prefixes, rounding.
 - **No contradictions.** The description, acceptance criteria, architecture and user request must agree. For example, never ask for "save all valid rows" and "all-or-nothing" without saying what happens when some rows are invalid. If a later task needs an earlier file changed, list that file in its `target_files`.
-- When revising a plan after a Final Design Review rejection, preserve what already works and update or add tasks to thoroughly resolve every critical gap.
+- When revising a plan after a Final Design Review rejection, add only the tasks that must change plus any new ones. Every task you leave out is kept exactly as it is.
 - You MUST follow the 3-step tool sequence: `set_plan_overview` → `add_design_task` (for each task) → `finalize_design_plan`."""
 
 
@@ -54,7 +54,8 @@ Guidelines:
 - **Build what is asked, completely, and nothing extra:** no speculative overloads, aliases, options or validation that the task does not call for.
 - **You may edit files from earlier tasks** when clean integration needs it (e.g. letting a transaction helper join an open transaction). Prefer a small direct fix over a workaround, and keep existing callers and tests working.
 - **Work one file at a time:** decide what the next file needs, write it, then think about the following one. Tiny siblings such as enums can go together. Write production code before its tests, and plan the tests only once the code they cover is on disk. The compiler and tests will catch slips faster than re-checking code in your head.
-- **Build on your earlier reasoning:** it stays in context, so continue from the decisions you already made. Design code by writing it to the file, not by drafting it in your reasoning first.
+- **Draft in the file, not in your reasoning.** Reasoning is for decisions: structure, behavior, tricky cases. The moment you would write out actual code, put it in the file instead. A file is a draft: `edit_file` changes it cheaply, the compiler checks it for free, and code written in your reasoning has to be written all over again. For a large file such as a screen or a parser, write a working first version, compile, then refine it with edits.
+- **Build on your earlier reasoning:** it stays in context, so continue from the decisions you already made.
 - **Submit once green:** when all `target_files` are written, the acceptance criteria are met and the build + tests pass, call `submit_task_deliverable` on the next turn.
 - **Keep the project root spotless & build onto ONE unified harness:**
   - NEVER redirect command output to temporary log files (e.g. do NOT use `> tc.log`, `> compile.log`, `> t.log`) and do NOT create temporary diagnostic scripts (e.g. `DiagTest.java`, `target/*.py`) — `run_command` already captures full `stdout` and `stderr` directly.
@@ -171,12 +172,15 @@ def build_director_prompt(
             f"**Critical Gaps**:\n{_bullets(review_verdict.critical_gaps, '(see instructions)')}\n"
             f"**Affected Tasks**: {', '.join(review_verdict.affected_task_ids) or 'All'}\n"
             f"**Revision Instructions**:\n{review_verdict.revision_instructions}\n\n"
-            "Rebuild the plan so every gap is resolved. Re-add tasks that already work with the SAME id and target files: "
-            "they are kept as done and not re-run. Rewrite affected tasks to say exactly what must change, and use NEW ids for new work."
+            "Resolve every gap with as few tasks as possible. Do NOT re-add tasks that already work: every task you leave out "
+            "is kept as done automatically. Re-add an affected task with its SAME id and target files, and say exactly what must "
+            "change. Give new work a NEW id, including changes to a task that is not listed as affected. "
+            "In `set_plan_overview`, pass `architecture` as \"unchanged\" unless it really changes."
         )
     parts += _guidance_section(user_guidance)
     parts.append(
-        "Build the plan incrementally via tool calls: first `set_plan_overview`, then `add_design_task` for each task, then `finalize_design_plan`."
+        "Build the plan incrementally via tool calls: first `set_plan_overview`, then `add_design_task` for each "
+        f"{'changed or new ' if cycle > 1 and previous_plan else ''}task, then `finalize_design_plan`."
     )
     return "\n\n".join(parts)
 
@@ -236,7 +240,8 @@ def build_engineer_prompt(
         parts.append("Take the target files one at a time, tests last. Start with what the first one needs.")
     parts.append(
         "Use `write_file` for new files and `edit_file` for changes to existing ones, "
-        "then call `submit_task_deliverable` when finished."
+        "then call `submit_task_deliverable` when finished. "
+        "Read what you need, decide the approach, then get a first version on disk and improve it there."
     )
     return "\n\n".join(parts)
 

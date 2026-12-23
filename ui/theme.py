@@ -1,123 +1,271 @@
-"""Studio theme CSS, dark/light tokens, and smooth animations."""
+"""Studio theme: color tokens for light and dark, shared styles, and small HTML helpers."""
 from __future__ import annotations
 
-STUDIO_CSS = """
-<!-- Loaded without blocking, so the studio opens instantly offline with system fonts -->
-<link rel="stylesheet" media="print" onload="this.media='all'"
-  href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap">
+import html
+
+# Page background per theme; the native window paints this before the page loads
+CANVAS = {"light": "#f3f4f1", "dark": "#121412"}
+
+# Semantic colors. Each resolves to a readable shade in both themes.
+ACCENT = "var(--accent)"
+GOOD = "var(--good)"
+WARN = "var(--warn)"
+BAD = "var(--bad)"
+MUTED = "var(--text-muted)"
+
+SCORE_COLORS = {True: GOOD, False: BAD}
+
+
+def tint(color: str, percent: int = 14) -> str:
+    """A translucent wash of a theme color."""
+    return f"color-mix(in srgb, {color} {percent}%, transparent)"
+
+
+def pill(text: str, color: str = "", dot: bool = False) -> str:
+    """HTML for a small status pill. The text is escaped."""
+    style = f' style="--c:{color}"' if color else ""
+    marker = '<span class="studio-dot"></span>' if dot else ""
+    return f'<span class="studio-pill"{style}>{marker}{html.escape(text)}</span>'
+
+
+def fmt_duration(seconds: float) -> str:
+    total = int(seconds)
+    hours, minutes, secs = total // 3600, total % 3600 // 60, total % 60
+    if hours:
+        return f"{hours}h {minutes:02d}m"
+    if minutes:
+        return f"{minutes}m {secs:02d}s"
+    return f"{seconds:.1f}s"
+
+
+STUDIO_CSS = (
+    """
 <style>
   :root {
-    --bg-canvas: #f8fafc;
+    color-scheme: light;
+    --bg-canvas: """
+    + CANVAS["light"]
+    + """;
     --bg-surface: #ffffff;
-    --bg-elevated: #f1f5f9;
-    --border-subtle: rgba(15, 23, 42, 0.09);
-    --border-strong: rgba(15, 23, 42, 0.16);
-    --text-primary: #0f172a;
-    --text-secondary: #475569;
-    --text-muted: #64748b;
-    --code-bg: #f1f5f9;
-    --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+    --bg-elevated: #f7f8f5;
+    --bg-hover: #e8eae4;
+    --border-subtle: rgba(24, 32, 22, 0.12);
+    --border-strong: rgba(24, 32, 22, 0.26);
+    --text-primary: #191e18;
+    --text-secondary: #434b41;
+    --text-muted: #5f685c;
+    --code-bg: #f6f7f4;
+    --accent: #276b3f;
+    --on-accent: #ffffff;
+    --good: #276b3f;
+    --warn: #805900;
+    --bad: #b0342a;
+    --role-director: #88398f;
+    --role-engineer: #a14a14;
+    --role-qa: #766000;
+    --role-review: #ab2c52;
+    --font-ui: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+    --font-mono: 'Cascadia Mono', 'Cascadia Code', Consolas, ui-monospace, monospace;
   }
 
   body.body--dark {
-    --bg-canvas: #090d16;
-    --bg-surface: #111827;
-    --bg-elevated: #1a2335;
-    --border-subtle: rgba(148, 163, 184, 0.12);
-    --border-strong: rgba(148, 163, 184, 0.24);
-    --text-primary: #f8fafc;
-    --text-secondary: #cbd5e1;
-    --text-muted: #94a3b8;
-    --code-bg: #0d1321;
-    --shadow-card: 0 4px 20px rgba(0, 0, 0, 0.35);
+    color-scheme: dark;
+    --bg-canvas: """
+    + CANVAS["dark"]
+    + """;
+    --bg-surface: #1a1d1a;
+    --bg-elevated: #222622;
+    --bg-hover: #2c312b;
+    --border-subtle: rgba(230, 240, 226, 0.10);
+    --border-strong: rgba(230, 240, 226, 0.24);
+    --text-primary: #ebeee8;
+    --text-secondary: #bcc3b8;
+    --text-muted: #949d90;
+    --code-bg: #151815;
+    --accent: #84c78e;
+    --on-accent: #0f1810;
+    --good: #84c78e;
+    --warn: #e2b552;
+    --bad: #f08a7b;
+    --role-director: #d6a0da;
+    --role-engineer: #e79f6b;
+    --role-qa: #d9c25f;
+    --role-review: #f0929f;
   }
 
+  /* Quasar components follow the same tokens (NiceGUI sets these inline, hence !important) */
   body {
-    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    --q-primary: var(--accent) !important;
+    --q-secondary: var(--text-secondary) !important;
+    --q-accent: var(--accent) !important;
+    --q-positive: var(--good) !important;
+    --q-negative: var(--bad) !important;
+    --q-warning: var(--warn) !important;
+    --q-info: var(--text-primary) !important;
+    --q-dark: var(--bg-surface) !important;
+    --q-dark-page: var(--bg-canvas) !important;
+    font-family: var(--font-ui);
     background-color: var(--bg-canvas) !important;
     color: var(--text-primary);
-    transition: background-color 0.2s ease, color 0.2s ease;
+  }
+  /* This layer is the one whose !important rules beat Quasar's */
+  @layer overrides {
+    .bg-primary, .bg-positive, .bg-negative, .bg-warning { color: var(--on-accent) !important; }
+    .bg-info { color: var(--bg-canvas) !important; }
+    /* Ordinary buttons stay neutral, so the accent marks only the main action */
+    .q-btn--flat.text-primary, .q-btn--outline.text-primary { color: var(--text-primary) !important; }
+    .studio-segment .q-btn { color: var(--text-muted) !important; }
+    .studio-segment .q-btn.is-active { color: var(--accent) !important; }
+  }
+  .q-btn { text-transform: none; letter-spacing: 0; font-weight: 600; border-radius: 8px; }
+  .q-btn--round { border-radius: 50%; }
+  .q-btn__content { flex-wrap: nowrap; }
+  .q-btn .q-icon { font-size: 18px; }
+  .q-btn .on-left { margin-right: 7px; }
+  .q-btn--outline::before { border-color: var(--border-strong) !important; }
+  .q-tab { text-transform: none; letter-spacing: 0; border-radius: 8px 8px 0 0; }
+  .q-tab__label { font-weight: 600; }
+  .q-field--outlined .q-field__control { border-radius: 8px; }
+  .q-field--outlined .q-field__control:before { border-color: var(--border-strong) !important; }
+  .q-menu { border: 1px solid var(--border-subtle); border-radius: 8px; }
+  .q-tooltip { background: var(--text-primary); color: var(--bg-canvas); font-size: 12px; }
+  .q-btn:focus-visible, .q-tab:focus-visible, [tabindex="0"]:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
-  code, pre, .font-mono {
-    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace !important;
-  }
+  code, pre, .font-mono { font-family: var(--font-mono) !important; }
+  .font-mono { font-variant-numeric: tabular-nums; }
 
+  .studio-header {
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+  }
   .studio-card {
     background-color: var(--bg-surface);
     border: 1px solid var(--border-subtle);
-    border-radius: 14px;
-    box-shadow: var(--shadow-card);
-    transition: border-color 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease;
+    border-radius: 12px;
+    box-shadow: none;
   }
-
   .studio-card-elevated {
     background-color: var(--bg-elevated);
     border: 1px solid var(--border-subtle);
-    border-radius: 12px;
+    border-radius: 9px;
+    box-shadow: none;
   }
-
-  .studio-border {
-    border-color: var(--border-subtle) !important;
+  .studio-border { border-color: var(--border-subtle) !important; }
+  .studio-scroll { display: block; overflow-y: auto; overscroll-behavior: contain; }
+  .studio-row { border-radius: 7px; cursor: pointer; }
+  .studio-row:hover { background: var(--bg-hover); }
+  .studio-row-selected, .studio-row-selected:hover {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--accent);
   }
+  .studio-clickable { cursor: pointer; transition: border-color 0.15s ease; }
+  .studio-clickable:hover { border-color: var(--border-strong) !important; }
 
   .text-studio-primary { color: var(--text-primary); }
   .text-studio-secondary { color: var(--text-secondary); }
   .text-studio-muted { color: var(--text-muted); }
+  .text-studio-accent { color: var(--accent); }
+  .text-studio-good { color: var(--good); }
+  .text-studio-warn { color: var(--warn); }
+  .text-studio-bad { color: var(--bad); }
 
-  /* Active agent node pulse */
-  @keyframes pulseRing {
-    0% { box-shadow: 0 0 0 0 var(--pulse-color, rgba(139, 92, 246, 0.45)); }
-    70% { box-shadow: 0 0 0 8px rgba(139, 92, 246, 0); }
-    100% { box-shadow: 0 0 0 0 rgba(139, 92, 246, 0); }
+  .studio-heading { font-size: 0.8rem; font-weight: 600; color: var(--text-secondary); }
+
+  .studio-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 10px;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    white-space: nowrap;
+    color: var(--c, var(--text-secondary));
+    background: color-mix(in srgb, var(--c, var(--text-muted)) 15%, transparent);
+  }
+  .studio-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--c, currentColor);
   }
 
+  /* Theme switch: three joined buttons, the active one filled */
+  .studio-segment { background: var(--bg-elevated); border-radius: 9px; padding: 2px; gap: 2px; }
+  .studio-segment .q-btn { border-radius: 7px; padding: 3px 8px; }
+  .studio-segment .q-btn.is-active { background: var(--bg-surface); box-shadow: 0 0 0 1px var(--border-subtle); }
+
+  /* The prompt box grows with its text, up to a limit that keeps the workspace on screen */
+  .studio-prompt textarea { max-height: 200px; overflow-y: auto !important; }
+  .studio-prompt-summary {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+  }
+
+  /* Active agent card */
+  @keyframes agentPulse {
+    0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--c) 40%, transparent); }
+    70%, 100% { box-shadow: 0 0 0 7px transparent; }
+  }
+  .agent-node { border: 1px solid var(--border-subtle); border-radius: 9px; }
   .agent-node-active {
-    animation: pulseRing 2s infinite cubic-bezier(0.4, 0, 0.6, 1);
+    border-color: var(--c) !important;
+    background: color-mix(in srgb, var(--c) 11%, transparent);
+    animation: agentPulse 2.2s infinite ease-out;
   }
 
-  /* Streaming cursor blink */
   @keyframes cursorBlink {
     0%, 49% { opacity: 1; }
     50%, 100% { opacity: 0; }
   }
-  .stream-cursor {
-    display: inline-block;
-    width: 8px;
-    height: 15px;
-    background: #06b6d4;
-    border-radius: 2px;
-    margin-left: 4px;
-    vertical-align: middle;
-    animation: cursorBlink 0.9s infinite;
-  }
-  .stream-cursor-think {
+  .stream-live > :last-child pre::after {
+    content: '';
     display: inline-block;
     width: 7px;
-    height: 13px;
-    background: #f59e0b;
-    border-radius: 2px;
-    margin-left: 4px;
-    vertical-align: middle;
-    animation: cursorBlink 0.9s infinite;
+    height: 1em;
+    margin-left: 3px;
+    border-radius: 1px;
+    vertical-align: text-bottom;
+    background: var(--accent);
+    animation: cursorBlink 1s infinite;
   }
 
-  /* Markdown polish */
-  .studio-markdown {
+  /* Live text panes. Each follows new text until the reader scrolls up. */
+  .studio-follow { overflow-y: auto; overscroll-behavior: contain; padding: 12px 16px; outline: none; }
+  .studio-follow pre {
+    margin: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: 0.8rem;
+    line-height: 1.6;
     color: var(--text-primary);
-    line-height: 1.65;
-    font-size: 0.92rem;
   }
+  .studio-follow.is-quiet pre { color: var(--text-secondary); }
+  .studio-follow .turn-mark { color: var(--warn); font-weight: 600; }
+
+  .studio-markdown { color: var(--text-primary); line-height: 1.65; font-size: 0.92rem; }
   .studio-markdown h1, .studio-markdown h2, .studio-markdown h3 {
     font-weight: 600;
+    line-height: 1.3;
     margin-top: 1.1em;
     margin-bottom: 0.45em;
     color: var(--text-primary);
   }
+  .studio-markdown h1 { font-size: 1.35rem; }
+  .studio-markdown h2 { font-size: 1.15rem; }
+  .studio-markdown h3 { font-size: 1rem; }
+  .studio-markdown a { color: var(--accent); }
   .studio-markdown pre {
     background: var(--code-bg) !important;
     border: 1px solid var(--border-subtle);
-    border-radius: 10px;
+    border-radius: 9px;
     padding: 12px 14px;
     overflow-x: auto;
     font-size: 0.83rem;
@@ -128,50 +276,63 @@ STUDIO_CSS = """
     border-radius: 5px;
     font-size: 0.85em;
   }
-  .studio-markdown pre code {
-    background: transparent;
-    padding: 0;
-  }
+  .studio-markdown pre code { background: transparent; padding: 0; }
 
-  /* Diff viewer styling */
+  /* Code colors from the studio palette instead of the Pygments defaults */
+  .codehilite span { color: inherit !important; font-weight: 400 !important; background: none !important; border: 0 !important; }
+  .codehilite span[class^="k"], .codehilite span.nt, .codehilite span.ow { color: var(--role-director) !important; }
+  .codehilite span[class^="s"] { color: var(--good) !important; }
+  .codehilite span[class^="m"], .codehilite span.il { color: var(--role-engineer) !important; }
+  .codehilite span.nc, .codehilite span.nf, .codehilite span.nd, .codehilite span.na { color: var(--role-qa) !important; }
+  .codehilite span[class^="c"] { color: var(--text-muted) !important; font-style: italic; }
+
   .diff-container {
-    font-family: 'JetBrains Mono', monospace;
+    font-family: var(--font-mono);
     font-size: 0.8rem;
     line-height: 1.5;
     background: var(--code-bg);
     border: 1px solid var(--border-subtle);
-    border-radius: 10px;
+    border-radius: 9px;
     overflow-x: auto;
     padding: 10px 0;
   }
-  .diff-line {
-    padding: 1px 14px;
-    white-space: pre;
-  }
-  .diff-add { background: rgba(16, 185, 129, 0.14); color: #10b981; }
-  .diff-del { background: rgba(244, 63, 94, 0.14); color: #f43f5e; }
-  .diff-hunk { background: rgba(59, 130, 246, 0.12); color: #3b82f6; font-weight: 600; }
+  .diff-line { padding: 1px 14px; white-space: pre; width: max-content; min-width: 100%; }
+  .diff-add { background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); }
+  .diff-del { background: color-mix(in srgb, var(--bad) 14%, transparent); color: var(--bad); }
+  .diff-hunk { background: var(--bg-elevated); color: var(--text-muted); font-weight: 600; }
 
-  .console-selectable {
-    user-select: text !important;
-    -webkit-user-select: text !important;
-    cursor: text;
-    outline: none;
-  }
-  .console-selectable:focus {
-    box-shadow: inset 0 0 0 1px rgba(6, 182, 212, 0.45);
-    border-radius: 10px;
-  }
+  .console-selectable { user-select: text !important; -webkit-user-select: text !important; cursor: text; }
 
-  /* Subtle scrollbars */
-  ::-webkit-scrollbar { width: 7px; height: 7px; }
+  ::-webkit-scrollbar { width: 9px; height: 9px; }
   ::-webkit-scrollbar-track { background: transparent; }
   ::-webkit-scrollbar-thumb {
-    background: rgba(148, 163, 184, 0.28);
+    background: var(--border-strong);
     border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
   }
-  ::-webkit-scrollbar-thumb:hover {
-    background: rgba(148, 163, 184, 0.48);
+  ::selection { background: color-mix(in srgb, var(--accent) 32%, transparent); }
+
+  @media (prefers-reduced-motion: reduce) {
+    .agent-node-active, .stream-live > :last-child pre::after { animation: none; }
   }
 </style>
+"""
+)
+
+# Reports the theme actually showing (System resolves in the browser), so the title bar can match it
+THEME_WATCH_JS = """
+<script>
+document.addEventListener('DOMContentLoaded', () => {
+  let last = null;
+  const report = () => {
+    const dark = document.body.classList.contains('body--dark');
+    if (dark === last || !window.emitEvent) return;
+    last = dark;
+    emitEvent('studio_theme', dark);
+  };
+  new MutationObserver(report).observe(document.body, {attributes: true, attributeFilter: ['class']});
+  const wait = setInterval(() => { report(); if (last !== null) clearInterval(wait); }, 200);
+});
+</script>
 """

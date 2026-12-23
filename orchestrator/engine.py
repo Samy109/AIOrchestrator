@@ -86,6 +86,19 @@ def _affected_ids(plan: DesignPlan, review: ReviewVerdict) -> set[str]:
     return hits or {t.id for t in plan.tasks}
 
 
+def merge_revision(plan: DesignPlan, previous: DesignPlan) -> None:
+    """Complete a revised plan with everything the Director left out because it does not change."""
+    if plan.architecture.strip(" .\"'").lower() in ("", "unchanged"):
+        plan.architecture = previous.architecture
+    listed = {t.id.lower() for t in plan.tasks}
+    kept = [t.model_copy(deep=True) for t in previous.tasks if t.id.lower() not in listed]
+    for task in kept:
+        if task.status != TaskStatus.PASSED:
+            task.status = TaskStatus.PENDING  # Never verified, so it gets another attempt
+            task.qa_iteration = 0
+    plan.tasks = kept + plan.tasks
+
+
 def carry_over_progress(plan: DesignPlan, previous: DesignPlan, review: ReviewVerdict) -> None:
     """Keep finished, unaffected tasks done in a revised plan, and retain history for the others."""
     affected = _affected_ids(previous, review)
@@ -109,7 +122,13 @@ def carry_over_progress(plan: DesignPlan, previous: DesignPlan, review: ReviewVe
             task.status = TaskStatus.PASSED
 
 
-def build_assembled_markdown(state: RunState) -> str:
+def _without_file_contents(task: DesignTask) -> str:
+    """The Engineer's own words, without the code appended after them for exports and diffs."""
+    starts = [task.current_output.find(f"\n\n#### `{f.path}`\n") for f in task.current_files]
+    return task.current_output[: min((s for s in starts if s >= 0), default=None)]
+
+
+def build_assembled_markdown(state: RunState, with_code: bool = True) -> str:
     """Compile the Director's plan and all task deliverables into one Markdown document."""
     plan = state.plan
     if not plan:
@@ -134,7 +153,7 @@ def build_assembled_markdown(state: RunState) -> str:
         lines += [f"### {t.id}: {t.title} `[{t.status.value.upper()}{badge}]`", ""]
         if t.current_files:
             lines += ["**Generated Files:** " + ", ".join(f"`{f.path}`" for f in t.current_files), ""]
-        lines += [t.current_output or "_Pending implementation..._", ""]
+        lines += [(t.current_output if with_code else _without_file_contents(t)) or "_Not started yet._", ""]
     if state.review_history:
         rev = state.review_history[-1]
         verdict = "APPROVED" if rev.approved else "REJECTED"
@@ -474,6 +493,7 @@ class OrchestratorEngine:
             raise RuntimeError("Director finalized the plan without adding any tasks.")
         if previous and review:
             carry_over_progress(plan, previous, review)
+            merge_revision(plan, previous)
         self.state.plan = plan
         self.state.prior_plan = None
         listing = "\n".join(f"- **{t.id}**: {t.title}" for t in plan.tasks)

@@ -8,6 +8,8 @@ from nicegui import ui
 from orchestrator.models import DesignTask, RunState
 from orchestrator.workspace import compute_unified_diff
 
+from ..theme import SCORE_COLORS, WARN, pill, tint
+
 
 def _render_diff_html(diff_text: str) -> str:
     if not diff_text.strip():
@@ -39,14 +41,14 @@ class DiffViewerPanel:
 
         with ui.column().classes("w-full gap-3"):
             with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
-                ui.label("Engineer ↔ QA Revision Diffs").classes("text-sm font-semibold")
+                ui.label("Engineer and QA revisions").classes("text-sm font-semibold")
                 self.task_select = (
-                    ui.select(options={}, label="Select Revised Task", on_change=self._render_selected)
+                    ui.select(options={}, label="Revised task", on_change=self._render_selected)
                     .classes("w-72")
                     .props("outlined dense")
                 )
 
-            with ui.scroll_area().classes("w-full").style("height: 530px;"):
+            with ui.element("div").classes("studio-scroll w-full").style("height: clamp(420px, 60vh, 900px);"):
                 self.diff_body = ui.column().classes("w-full gap-4 pr-2")
 
     def update(self, state: RunState) -> None:
@@ -77,9 +79,9 @@ class DiffViewerPanel:
             with self.diff_body:
                 with ui.column().classes("w-full items-center justify-center py-14 text-center gap-2"):
                     ui.icon("difference", size="34px").classes("text-studio-muted opacity-40")
-                    ui.label("No Revisions Yet").classes("text-sm font-medium text-studio-muted")
+                    ui.label("No revisions yet").classes("text-sm font-medium text-studio-muted")
                     ui.label(
-                        "When QA fails a task and the Engineer revises it, color-coded diffs between iterations appear here."
+                        "When QA fails a task and the Engineer revises it, the changes between iterations appear here."
                     ).classes("text-xs text-studio-muted max-w-[360px]")
             return
 
@@ -98,20 +100,18 @@ class DiffViewerPanel:
                         ui.label(
                             f"Cycle {prev_rev.cycle} Iter {prev_rev.iteration}  →  "
                             f"Cycle {next_rev.cycle} Iter {next_rev.iteration}"
-                        ).classes("text-xs font-bold font-mono text-cyan-400")
+                        ).classes("text-xs font-semibold font-mono text-studio-secondary")
                         if next_rev.qa_verdict:
                             v = next_rev.qa_verdict
-                            col = "#10b981" if v.passed else "#f43f5e"
-                            ui.label(f"Result: {'PASS' if v.passed else 'FAIL'} ({v.score}/100)").classes(
-                                "text-xs font-semibold"
-                            ).style(f"color:{col};")
+                            result = f"{'Passed' if v.passed else 'Failed'} {v.score}/100"
+                            ui.html(pill(result, SCORE_COLORS[v.passed]), sanitize=False)
 
                     if qa_trigger and not qa_trigger.passed:
                         with ui.column().classes("w-full p-2.5 rounded-lg mb-1").style(
-                            "background: rgba(245, 158, 11, 0.10); border-left: 3px solid #f59e0b;"
+                            f"background: {tint(WARN, 12)};"
                         ):
-                            ui.label(f"QA Feedback Triggering Revision ({qa_trigger.score}/100):").classes(
-                                "text-xs font-semibold text-amber-400"
+                            ui.label(f"QA feedback that triggered this revision ({qa_trigger.score}/100)").classes(
+                                "text-xs font-semibold text-studio-warn"
                             )
                             ui.label(qa_trigger.summary).classes("text-xs")
                             if qa_trigger.fix_instructions:

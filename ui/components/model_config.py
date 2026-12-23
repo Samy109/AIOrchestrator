@@ -17,6 +17,9 @@ from orchestrator.ollama_client import OllamaClient
 from orchestrator.storage import save_config
 
 
+AUTO_FALLBACK = "Pick another installed model automatically"
+
+
 class ModelConfigDialog:
     """Configure Ollama URL, per-role models, context limits, temperatures, and loop limits."""
 
@@ -55,114 +58,78 @@ class ModelConfigDialog:
         self._build()
 
     def _build(self) -> None:
-        with self.dialog, ui.card().classes("w-[860px] max-w-[96vw] max-h-[90vh] studio-card p-5"):
-            with ui.row().classes("w-full items-center justify-between mb-3"):
-                with ui.row().classes("items-center gap-2"):
-                    ui.icon("tune", size="22px").classes("text-violet-400")
-                    ui.label("Team Models, Context Limits & Run Settings").classes("text-lg font-semibold")
-                ui.button(icon="close", on_click=self.dialog.close).props("flat round dense")
+        config = self.config
+        with self.dialog, ui.card().classes(
+            "w-[920px] max-w-[96vw] h-[88vh] studio-card p-0 gap-0 no-wrap overflow-hidden"
+        ):
+            with ui.row().classes("w-full items-center justify-between px-6 py-4 border-b studio-border"):
+                ui.label("Models and settings").classes("text-lg font-semibold")
+                ui.button(icon="close", on_click=self.dialog.close).props('flat round dense aria-label="Close"')
 
-            # Ollama Connection + Global Controls
-            with ui.row().classes("w-full items-center gap-3 mb-3 flex-wrap"):
-                self.url_input = (
-                    ui.input(label="Ollama Host URL", value=self.config.ollama_url)
-                    .classes("flex-1 min-w-[240px] font-mono text-xs")
-                    .props("outlined dense")
-                )
-                ui.button(
-                    "Refresh Models",
-                    icon="refresh",
-                    on_click=self.refresh_models,
-                ).props("outline dense")
-                self.status_label = ui.label("").classes("text-xs text-studio-muted")
-
-            # Global Context Limit Shortcut
-            with ui.row().classes("w-full items-center justify-between studio-card-elevated px-3 py-2 mb-3 flex-wrap gap-2"):
-                ui.label("Quick Apply Context Limit (num_ctx) to All Roles:").classes("text-xs font-medium")
-                with ui.row().classes("items-center gap-1.5 flex-wrap"):
-                    for label, val in CONTEXT_PRESETS:
-                        ui.button(
-                            label,
-                            on_click=lambda v=val: self._apply_ctx_all(v),
-                        ).props("outline dense size=sm").classes("font-mono text-xs")
-
-            # Per-Role Cards
-            with ui.scroll_area().classes("w-full h-[380px] pr-2 mb-3"):
-                self.roles_container = ui.column().classes("w-full gap-3")
-
-            # Loop, Tool-Calling Fallback & Disk Settings
-            with ui.column().classes("w-full studio-card-elevated px-4 py-3 mb-4 gap-3"):
-                with ui.row().classes("w-full items-center gap-3 flex-wrap"):
-                    fb_init_opts = {"": "Auto-pick another installed model"}
-                    if self.config.fallback_model:
-                        fb_init_opts[self.config.fallback_model] = self.config.fallback_model
-                    self.fallback_model_select = (
-                        ui.select(
-                            options=fb_init_opts,
-                            value=self.config.fallback_model or "",
-                            label="Tool-Calling Fallback Model (after 3 failures)",
+            with ui.column().classes("w-full flex-1 min-h-0 overflow-y-auto px-6 py-5 gap-6 no-wrap"):
+                with ui.column().classes("w-full gap-2"):
+                    with ui.row().classes("w-full items-center gap-3 no-wrap"):
+                        self.url_input = (
+                            ui.input(label="Ollama address", value=config.ollama_url)
+                            .classes("flex-1 font-mono")
+                            .props("outlined dense")
                         )
-                        .classes("flex-1 min-w-[260px]")
-                        .props("outlined dense")
-                    )
-                    self.max_tool_failures_input = (
-                        ui.number(
-                            label="Tool Fails Before Switch",
-                            value=self.config.max_tool_failures,
-                            min=1,
-                            max=10,
-                            step=1,
-                        )
-                        .classes("w-44 font-mono")
-                        .props("outlined dense")
-                    )
+                        ui.button("Refresh models", icon="refresh", on_click=self.refresh_models).props("outline")
+                    self.status_label = ui.label("").classes("text-xs text-studio-muted")
 
-                with ui.row().classes("w-full items-center justify-between flex-wrap gap-4"):
-                    with ui.row().classes("items-center gap-4 flex-wrap"):
-                        self.max_qa_input = (
-                            ui.number(
-                                label="Max Engineer↔QA Loops",
-                                value=self.config.max_qa_loops,
-                                min=1,
-                                max=15,
-                                step=1,
-                            )
+                with ui.column().classes("w-full gap-3"):
+                    with ui.row().classes("w-full items-center justify-between gap-2"):
+                        ui.label("Team").classes("text-base font-semibold")
+                        with ui.row().classes("items-center gap-1"):
+                            ui.label("Context for everyone").classes("text-xs text-studio-muted mr-1")
+                            for label, val in CONTEXT_PRESETS:
+                                ui.button(label, on_click=lambda v=val: self._apply_ctx_all(v)).props(
+                                    "flat dense size=sm"
+                                ).classes("px-1.5")
+                    self.roles_container = ui.column().classes("w-full gap-3")
+
+                with ui.column().classes("w-full gap-3"):
+                    ui.label("Run").classes("text-base font-semibold")
+                    with ui.element("div").classes("w-full grid grid-cols-1 sm:grid-cols-2 gap-3"):
+                        fallback_options = {"": AUTO_FALLBACK}
+                        if config.fallback_model:
+                            fallback_options[config.fallback_model] = config.fallback_model
+                        self.fallback_model_select = ui.select(
+                            options=fallback_options, value=config.fallback_model or "", label="Fallback model"
+                        ).props("outlined dense")
+                        self.max_tool_failures_input = ui.number(
+                            label="Failed tool calls before fallback",
+                            value=config.max_tool_failures, min=1, max=10, step=1,
+                        ).props("outlined dense")
+                        self.max_qa_input = ui.number(
+                            label="Attempts per task (Engineer and QA)",
+                            value=config.max_qa_loops, min=1, max=15, step=1,
+                        ).props("outlined dense")
+                        self.max_cycles_input = ui.number(
+                            label="Design cycles (Review and replan)",
+                            value=config.max_macro_cycles, min=1, max=10, step=1,
+                        ).props("outlined dense")
+                    with ui.column().classes("w-full gap-0"):
+                        self.write_disk_switch = ui.switch(
+                            "Write files to the project folder", value=config.write_files_to_disk
+                        )
+                        self.shell_cmd_switch = ui.switch(
+                            "Let agents run build and test commands", value=config.allow_shell_commands
+                        )
+                        self.unload_switch = ui.switch(
+                            "Free GPU memory when switching models", value=config.unload_on_model_switch
+                        )
+                    with ui.row().classes("items-center gap-3"):
+                        ui.label("Sound volume").classes("text-sm")
+                        self.volume_slider = (
+                            ui.slider(min=0.05, max=0.6, step=0.05, value=config.audio_volume)
                             .classes("w-40")
-                            .props("outlined dense")
+                            .props('aria-label="Sound volume"')
                         )
-                        self.max_cycles_input = (
-                            ui.number(
-                                label="Max Review→Director Cycles",
-                                value=self.config.max_macro_cycles,
-                                min=1,
-                                max=10,
-                                step=1,
-                            )
-                            .classes("w-48")
-                            .props("outlined dense")
-                        )
-                    self.write_disk_switch = ui.switch(
-                        "Write generated files directly to project folder",
-                        value=self.config.write_files_to_disk,
-                    )
-                    self.unload_switch = ui.switch(
-                        "Unload previous model from VRAM on switch",
-                        value=self.config.unload_on_model_switch,
-                    )
-                    self.shell_cmd_switch = ui.switch(
-                        "Allow build/test commands (run_command)",
-                        value=self.config.allow_shell_commands,
-                    )
-                    with ui.row().classes("items-center gap-2"):
-                        ui.icon("volume_up", size="18px").classes("text-studio-muted")
-                        ui.label("Chime Vol").classes("text-xs text-studio-muted")
-                        self.volume_slider = ui.slider(
-                            min=0.05, max=0.6, step=0.05, value=self.config.audio_volume
-                        ).classes("w-24")
 
-            with ui.row().classes("w-full items-center justify-end gap-2"):
+            with ui.row().classes("w-full items-center justify-end gap-2 px-6 py-3.5 border-t studio-border"):
                 ui.button("Cancel", on_click=self.dialog.close).props("flat")
-                ui.button("Save Team Config", icon="save", on_click=self._save).props("color=primary")
+                ui.button("Save", on_click=self._save).props("color=primary unelevated").classes("px-5")
 
     async def open(self) -> None:
         self.dialog.open()
@@ -170,23 +137,23 @@ class ModelConfigDialog:
 
     async def refresh_models(self) -> None:
         url = (self.url_input.value or "http://localhost:11434").strip()
-        self.status_label.text = "Connecting to Ollama..."
+        self.status_label.text = "Connecting..."
         # Probe with a separate client: the shared one may be serving an active run, and Save applies the URL
         probe = OllamaClient(url)
         try:
             self.models = await probe.list_models(include_context=True)
             if self.models:
-                self.status_label.text = f"Connected · {len(self.models)} local model(s) found"
+                self.status_label.text = f"Connected, {len(self.models)} models installed"
                 # Skip while previewing another host: Save applies that one
                 if probe.base_url == self.ollama.base_url:
                     if self.config.reconcile_models(self.models):
                         save_config(self.config)
                         self.on_saved()
             else:
-                self.status_label.text = "Connected · No models pulled yet (run `ollama pull ...`)"
+                self.status_label.text = "Connected, but no models are installed. Run: ollama pull <model>"
         except Exception as exc:
             self.models = []
-            self.status_label.text = f"Offline: {exc}"
+            self.status_label.text = f"Can't reach Ollama: {exc}"
         finally:
             await probe.aclose()
 
@@ -210,16 +177,11 @@ class ModelConfigDialog:
     def _apply_ctx_all(self, value: int) -> None:
         for role, inp in self._role_ctx_inputs.items():
             inp.value = value
-        ui.notify(f"Set all roles to {value:,} context tokens", type="info")
+        ui.notify(f"Context set to {value:,} for every role. Save to keep it.", type="info")
 
     def _on_role_model_change(self, role: AgentRole, model_name: str) -> None:
-        lbl = self._role_max_ctx_labels.get(role)
-        info = self._model_info_by_name(model_name)
-        if lbl:
-            if info and info.context_length:
-                lbl.text = f"Model native max: {info.context_length:,} tokens"
-            else:
-                lbl.text = ""
+        if label := self._role_max_ctx_labels.get(role):
+            label.text = self._native_max(self._model_info_by_name(model_name))
 
     def _render_roles(self) -> None:
         self.roles_container.clear()
@@ -234,7 +196,7 @@ class ModelConfigDialog:
         opts = self._model_options()
 
         if self.fallback_model_select is not None:
-            fb_opts = {"": "Auto-pick another installed model", **opts}
+            fb_opts = {"": AUTO_FALLBACK, **opts}
             fallback = self.config.fallback_model or ""
             if not self.models:
                 fb_opts.setdefault(fallback, fallback)
@@ -248,98 +210,67 @@ class ModelConfigDialog:
                 rc = self.config.roles[role]
                 info = self._model_info_by_name(rc.model)
 
-                with ui.card().classes("w-full studio-card-elevated p-3.5").style(
-                    f"border-left: 4px solid {meta['color']};"
-                ):
-                    with ui.row().classes("w-full items-center justify-between mb-2"):
-                        with ui.row().classes("items-center gap-2"):
+                with ui.card().classes("w-full studio-card-elevated p-4 gap-3"):
+                    with ui.row().classes("w-full items-start justify-between gap-3 no-wrap"):
+                        with ui.row().classes("items-start gap-3 no-wrap"):
                             ui.icon(meta["icon"], size="20px").style(f"color: {meta['color']}")
-                            ui.label(meta["label"]).classes("font-semibold text-sm")
-                            ui.label(meta["description"]).classes("text-xs text-studio-muted")
-                        max_txt = f"Model native max: {info.context_length:,} tokens" if (info and info.context_length) else ""
-                        self._role_max_ctx_labels[role] = ui.label(max_txt).classes(
-                            "text-xs font-mono text-studio-muted"
+                            with ui.column().classes("gap-0"):
+                                ui.label(meta["label"]).classes("font-semibold text-sm")
+                                ui.label(meta["description"]).classes("text-xs text-studio-muted")
+                        self._role_max_ctx_labels[role] = ui.label(self._native_max(info)).classes(
+                            "text-xs text-studio-muted whitespace-nowrap"
                         )
 
-                    with ui.row().classes("w-full items-center gap-3 flex-wrap"):
-                        sel = (
-                            ui.select(
-                                options=opts,
-                                value=rc.model if rc.model in opts else (next(iter(opts), None)),
-                                label="Ollama Model",
-                                on_change=lambda e, r=role: self._on_role_model_change(r, e.value or ""),
-                            )
-                            .classes("flex-1 min-w-[260px]")
-                            .props("outlined dense")
+                    self._role_model_selects[role] = (
+                        ui.select(
+                            options=opts,
+                            value=rc.model if rc.model in opts else next(iter(opts), None),
+                            label="Model",
+                            on_change=lambda e, r=role: self._on_role_model_change(r, e.value or ""),
                         )
-                        self._role_model_selects[role] = sel
-
-                        ctx_inp = (
-                            ui.number(
-                                label="Context Limit (num_ctx)",
-                                value=rc.num_ctx,
-                                min=1024,
-                                max=262144,
-                                step=1024,
-                            )
-                            .classes("w-44 font-mono")
-                            .props("outlined dense")
-                        )
+                        .classes("w-full")
+                        .props("outlined dense")
+                    )
+                    with ui.element("div").classes("w-full grid grid-cols-2 sm:grid-cols-4 gap-3"):
+                        ctx_inp = ui.number(
+                            label="Context (tokens)", value=rc.num_ctx, min=1024, max=1_048_576, step=1024
+                        ).props("outlined dense")
                         self._role_ctx_inputs[role] = ctx_inp
-
-                        temp_inp = (
-                            ui.number(
-                                label="Temp",
-                                value=rc.temperature,
-                                min=0.0,
-                                max=1.5,
-                                step=0.05,
-                                format="%.2f",
-                            )
-                            .classes("w-24 font-mono")
-                            .props("outlined dense")
-                        )
-                        self._role_temp_inputs[role] = temp_inp
-
-                        ka_inp = (
-                            ui.input(label="Keep Alive", value=rc.keep_alive)
-                            .classes("w-24 font-mono")
-                            .props("outlined dense")
-                        )
-                        self._role_keepalive_inputs[role] = ka_inp
-
                         self._role_think_selects[role] = (
                             ui.select(
                                 options=THINK_OPTIONS,
                                 value=rc.think if rc.think in THINK_OPTIONS else "",
                                 label="Thinking",
                             )
-                            .classes("w-36")
                             .props("outlined dense")
-                            .tooltip("Reasoning is often most of a slow run. Lower it for faster turns.")
+                            .tooltip("Thinking is often most of a slow run. Lower it for faster turns.")
                         )
+                        self._role_temp_inputs[role] = ui.number(
+                            label="Temperature", value=rc.temperature, min=0.0, max=1.5, step=0.05, format="%.2f"
+                        ).props("outlined dense")
+                        self._role_keepalive_inputs[role] = ui.input(
+                            label="Keep loaded for", value=rc.keep_alive
+                        ).props("outlined dense")
 
-                    # Per-role context preset pills
-                    with ui.row().classes("w-full items-center gap-1 mt-2"):
-                        ui.label("Ctx presets:").classes("text-[11px] text-studio-muted mr-1")
+                    with ui.row().classes("w-full items-center gap-1 -mt-1"):
                         for p_label, p_val in CONTEXT_PRESETS:
                             ui.button(
-                                p_label,
-                                on_click=lambda _, inp=ctx_inp, v=p_val: setattr(inp, "value", v),
-                            ).props("flat dense size=xs").classes("font-mono text-[11px]")
+                                p_label, on_click=lambda _, inp=ctx_inp, v=p_val: setattr(inp, "value", v)
+                            ).props("flat dense size=sm").classes("px-1.5")
 
-                    with ui.expansion("Custom System Prompt Override (Optional)", icon="edit_note").classes(
-                        "w-full text-xs mt-1"
-                    ).props("dense"):
-                        prompt_inp = (
+                    with ui.expansion("Custom system prompt").classes("w-full text-sm").props("dense"):
+                        self._role_prompt_inputs[role] = (
                             ui.textarea(
-                                placeholder="Leave blank to use the built-in role system prompt...",
+                                placeholder="Leave empty to use the built-in prompt for this role",
                                 value=rc.system_prompt_override,
                             )
-                            .classes("w-full text-xs font-mono")
+                            .classes("w-full font-mono")
                             .props("outlined autogrow rows=2")
                         )
-                        self._role_prompt_inputs[role] = prompt_inp
+
+    @staticmethod
+    def _native_max(info: OllamaModelInfo | None) -> str:
+        return f"Model supports up to {info.context_length:,}" if info and info.context_length else ""
 
     def _save(self) -> None:
         self.ollama.set_base_url(self.url_input.value or "")
@@ -378,7 +309,7 @@ class ModelConfigDialog:
         save_config(self.config)
         self.on_saved()
         self.dialog.close()
-        ui.notify("Team configuration saved!", type="positive")
+        ui.notify("Settings saved", type="positive")
         if shared := self.config.context_reload_models():
             ui.notify(
                 f"{', '.join(shared)} has different context limits per role. Ollama reloads the model at every "
