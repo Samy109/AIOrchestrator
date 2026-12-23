@@ -8,7 +8,7 @@ from unittest import mock
 
 import httpx
 
-from orchestrator import secret_store, storage
+from orchestrator import reference, secret_store, storage
 from orchestrator.models import AgentRole
 from orchestrator.reference import Docset, ReferenceLibrary
 from orchestrator.registries import LookupFailed
@@ -133,7 +133,36 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.library.books_dir.mkdir(parents=True)
         (self.library.books_dir / "Tips.md").write_text("# Closures\n\nA closure captures variables.", encoding="utf-8")
         self.assertEqual(self.library.import_books(), 1)
-        self.assertEqual(self.library.search("closure captures")[0].title, "Tips")
+        self.assertEqual(self.library.search("closure captures")[0].title, "Tips: Closures")
+
+    async def test_book_results_name_the_book_and_chapter(self):
+        for name, text in {
+            "java-patterns/observer/README.md": "---\ntitle: \"Observer Pattern\"\n---\nNotifies listeners.",
+            "java-patterns/visitor/README.md": "# Visitor\n\nWalks a tree of nodes.",
+            "guide/index.md": "Welcome readers.",
+            "notes/long.md": "plain words here\n" * 3_000,  # No heading to find, and no time wasted looking
+        }.items():
+            path = self.library.books_dir / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        self.library.import_books()
+        observer = self.library.search("notifies listeners")[0]
+        self.assertEqual(observer.title, "java patterns observer: Observer Pattern")
+        self.assertEqual(self.library.search("walks nodes")[0].title, "java patterns visitor")
+        self.assertEqual(self.library.search("welcome readers")[0].title, "guide")
+        self.assertIn("Notifies listeners", self.library.page(observer.title, observer.docset))
+        self.assertNotIn("Walks", self.library.page(observer.title, observer.docset))
+
+    async def test_docs_of_the_named_language_come_first(self):
+        for slug, release in (("openjdk~25", "25"), ("dart~3", "3"), ("go", "1")):
+            pages = {f"list {i}": f"<p>Sort a list with a comparator in {slug}.</p>" for i in range(8)}
+            self.library.import_docset(Docset(slug, slug, release, 1, ""), pages)
+        found = self.library.search("How do I sort a list with a comparator in Java?")
+        self.assertEqual([p.docset for p in found[:4]], ["openjdk~25"] * 4)
+        self.assertEqual(len(found), 6)
+        self.assertEqual({p.docset for p in self.library.search("golang sort list")[:4]}, {"go"})
+        self.assertEqual({p.docset for p in self.library.search("sort a list in Go")[:4]}, {"go"})
+        self.assertEqual(reference._named_docsets("Where does the cursor go after a sort?", ["go", "openjdk~25"]), [])
 
     async def test_registry_text_is_never_returned(self):
         data = {

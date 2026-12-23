@@ -87,7 +87,9 @@ class LookupSettings:
 
     def _show_installed(self) -> None:
         sets = self.library.installed()
-        names = ", ".join(f"{name} {release}".strip() for _, name, release, _ in sets)
+        names = ", ".join(f"{name} {release}".strip() for _, name, release, _ in sets[:40])
+        if len(sets) > 40:
+            names = f"{len(sets)} sets with {sum(s[3] for s in sets):,} passages, including {names}"
         self.installed_label.text = f"Installed: {names}" if sets else "Nothing installed yet."
 
     def save(self) -> str:

@@ -27,7 +27,7 @@ flowchart LR
 - **Visual Pipeline & Task Tracker**: Animated 4-node workflow bar showing active models, cycle, task and revision counts, paired with the Director's interactive task plan sidebar.
 - **Project Folder Creation & Direct Disk Writes**: Browse or create a target project folder (with native Windows OS folder picker), automatically write generated files safely inside it, and inspect them in the live **Project Files** explorer.
 - **Online lookups with prompt-injection protection**: The Director and Engineer can check current package versions, search the web and read pages. See [Lookups](#lookups).
-- **Offline programming reference**: Download official docs from DevDocs or add your own books, and agents search them without a connection.
+- **Offline programming reference**: Download official docs from DevDocs or add your own books, and agents search them without a connection. Docs for the language or tool a question names are searched first.
 - **Engineer ↔ QA Revision Diffs**: Color-coded unified diffs across iterations and macro cycles alongside the QA feedback that triggered each revision.
 - **Light, Dark or System theme**: Pick one in the top bar. The Windows title bar follows it, and System follows Windows.
 - **Native Windows app**: `pywebview` + `NiceGUI` window with system fonts, optional sounds, run history, and `.md` / `.json` export.

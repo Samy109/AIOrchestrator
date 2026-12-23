@@ -148,7 +148,7 @@ class Researcher:
         self._count()
         question = self._question(raw_question)
         passages = await asyncio.to_thread(self._library.search, question)
-        offline = [Source(f"{p.docset} docs", p.body, title=p.title, docset=p.docset) for p in passages]
+        offline = [Source("your books" if p.docset == "my-books" else f"{p.docset} docs", p.body, title=p.title, docset=p.docset) for p in passages]
         if reply := await self._answer(question, offline, "the offline reference"):
             return reply
         if not self._key:

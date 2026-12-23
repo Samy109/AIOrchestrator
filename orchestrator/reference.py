@@ -29,6 +29,17 @@ _STOPWORDS = frozenset(
 )
 
 
+_ALSO_WORDS = frozenset(
+    "go c d r q love click flow fish async less composer trio rack pony phoenix crystal dart nix falcon bottle varnish grunt "
+    "bower liquid modernizr flask express node backbone underscore http requests immutable marionette meteor lit sass".split()
+)
+_ALIASES = {
+    "java": "openjdk", "jdk": "openjdk", "swing": "swing openjdk", "javafx": "javafx openjdk", "js": "javascript",
+    "ts": "typescript", "py": "python", "golang": "go", "c++": "cpp", "node.js": "node", "nodejs": "node", "postgres": "postgresql",
+    "k8s": "kubernetes", "vue.js": "vue", "next.js": "nextjs", "react.js": "react", "junit": "junit openjdk",
+}  # fmt: skip
+
+
 @dataclass
 class Passage:
     title: str
@@ -97,6 +108,20 @@ def terms(question: str) -> list[str]:
     return list(dict.fromkeys(w for w in words if w.lower() not in _STOPWORDS))[:14]
 
 
+def _named_docsets(question: str, slugs: list[str]) -> list[str]:
+    """Docsets for the languages and tools a question names."""
+    text = " " + re.sub(r"[^a-z0-9+#.]+", " ", question.lower()).replace(". ", " ") + " "
+    for word, slug in _ALIASES.items():
+        text = text.replace(f" {word} ", f" {slug} ")
+    found = []
+    for slug in slugs:
+        name = slug.split("~")[0].replace("_", " ")
+        # "Go" and "Click" are tools, "go" and "click" are usually just words
+        if f" {name} " in text and (name not in _ALSO_WORDS or re.search(rf"\b{name.title()}\b|\b{name}lang\b", question)):
+            found.append(slug)
+    return found
+
+
 class ReferenceLibrary:
     def __init__(self, path: Optional[Path] = None) -> None:
         self._path = path
@@ -131,7 +156,8 @@ class ReferenceLibrary:
 
     def _replace(self, docset: Docset, rows: Iterable[tuple[str, str]]) -> int:
         with self._write_lock, closing(self._open()) as db, db:
-            db.execute("DELETE FROM passages WHERE docset = ?", (docset.slug,))
+            if db.execute("SELECT 1 FROM docsets WHERE slug = ?", (docset.slug,)).fetchone():
+                db.execute("DELETE FROM passages WHERE docset = ?", (docset.slug,))  # Reads the whole library
             count = 0
             for title, body in rows:
                 db.execute("INSERT INTO passages VALUES (?, ?, ?)", (title, body, docset.slug))
@@ -168,8 +194,9 @@ class ReferenceLibrary:
                     text = _book_text(book)
                 except (OSError, ValueError, KeyError, RuntimeError, zipfile.BadZipFile):
                     continue
+                title = clean_text(_book_title(book.relative_to(self.books_dir), text))
                 for piece in split_passages(clean_text(text)):
-                    yield book.stem[:160], piece
+                    yield title, piece
 
         if files:
             self._replace(Docset("my-books", "Your books", "", 0, "Your own files"), rows())
@@ -182,17 +209,42 @@ class ReferenceLibrary:
         if not words or not self.path.is_file():
             return []
         query = " OR ".join(f'"{w}"' for w in words)
+        select = "SELECT title, body, docset FROM passages WHERE passages MATCH ?"
+        ranked = "ORDER BY bm25(passages, 6.0, 1.0) LIMIT ?"
         with closing(self._open()) as db:
-            rows = db.execute(
-                "SELECT title, body, docset FROM passages WHERE passages MATCH ? ORDER BY bm25(passages, 6.0, 1.0) LIMIT ?",
-                (query, limit),
-            ).fetchall()
+            rows = db.execute(f"{select} {ranked}", (query, limit)).fetchall()
+            slugs = [slug for (slug,) in db.execute("SELECT slug FROM docsets")]
+            if named := _named_docsets(question, slugs):  # Those docs first, then the best of everything else
+                marks = ", ".join("?" * len(named))
+                own = db.execute(f"{select} AND docset IN ({marks}) {ranked}", (query, *named, limit - limit // 3)).fetchall()
+                rows = list(dict.fromkeys(own + rows))[:limit]
         return [Passage(*row) for row in rows]
 
     def page(self, title: str, docset: str) -> str:
         with closing(self._open()) as db:
-            rows = db.execute("SELECT body FROM passages WHERE docset = ? AND title = ? ORDER BY rowid", (docset, title))
+            # The title search uses the index; comparing titles alone would read the whole library
+            rows = db.execute(
+                "SELECT body FROM passages WHERE passages MATCH ? AND docset = ? AND title = ? ORDER BY rowid",
+                ('title : "' + title.replace('"', '""') + '"', docset, title),
+            )
             return "\n\n".join(r[0] for r in rows.fetchmany(200))
+
+
+_FRONT_TITLE_RE = re.compile(r"title:\s*(.+)", re.IGNORECASE)
+
+
+def _book_title(relative: Path, text: str) -> str:
+    """Book and chapter, from the folders a file is in and its first heading."""
+    parts = [p for p in relative.with_suffix("").parts if p.lower() not in ("readme", "index", "src", "docs")]
+    place = " ".join(re.sub(r"[_-]+", " ", p) for p in parts) or relative.stem
+    lines = text[:6_000].lstrip("\ufeff").splitlines()[:60] if relative.suffix.lower() == ".md" else []
+    heading = next((ln[2:] for ln in lines if ln.startswith("# ")), "")
+    if lines and lines[0].strip() == "---":  # Front matter names the page better than its first heading
+        heading = next((m[1].strip(" \"'") for ln in lines if (m := _FRONT_TITLE_RE.match(ln))), heading)
+    heading = re.sub(r"[*`#]|\]\([^)]*\)|\[", "", heading).strip()
+    if not heading or heading.lower() in place.lower():
+        return place[:160]
+    return f"{place[: 157 - len(heading[:90])]}: {heading[:90]}"
 
 
 def _book_text(path: Path) -> str:
