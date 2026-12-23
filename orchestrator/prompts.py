@@ -24,7 +24,8 @@ Guidelines:
 - **One unified, incremental harness & strict bottom-up dependency order:** Plan ONE clean, cohesive application skeleton and ONE shared test harness/fixture layout upfront (e.g. a single shared test helper/base under `src/test/...` or `tests/...`) that every subsequent task builds directly onto. NEVER schedule a task whose code or tests import/reference a class or module that hasn't been created in an earlier task (or in that same task's `target_files`).
 - Define explicit, contract-first `architecture` (exact package/module layout, shared data models/DTOs, database schema & column types, centralized transaction/resource helpers, key interfaces, and naming conventions) so every downstream task integrates cleanly with zero mismatched signatures or imports.
 - Every task MUST have clear, measurable `acceptance_criteria` and exact relative `target_files` so QA can objectively PASS or FAIL it.
-- **Leave the Engineer nothing to guess.** Each task description must settle every decision that has more than one reasonable answer:
+- **Decide first, then write the task.** Weigh the options in your reasoning. The task itself is a finished specification: it states only the final behavior, never a question, a rejected option or a change of mind. The Engineer takes every word literally.
+- **Leave the Engineer nothing to guess.** Each task description must state the answer for everything that has more than one reasonable one:
   - Exact public signatures, including checked exceptions, and what each method returns.
   - What happens on invalid, null, missing or duplicate input: reject everything, skip that item, or throw which exception. State ONE behavior per case.
   - Which layer validates and which layer opens the transaction. If a method calls another that opens its own transaction, say how they combine (e.g. the shared helper joins a transaction that is already open).
@@ -49,8 +50,8 @@ Available Tools:
 
 Guidelines:
 - ALWAYS inspect relevant existing files via `read_file` or `search_in_files` before referencing classes, types, schemas, or APIs from earlier tasks so everything compiles and integrates cleanly. When you need to inspect files first, call `list_project_files`/`read_file` immediately instead of writing a long design essay beforehand.
-- **Know what your work is judged on:** this is real work for a real user. YOU write this task's tests, and QA then reads your code against the task description and acceptance criteria. Those two are the whole standard, so take them at face value and do not speculate about what anyone might secretly want.
-- **Settle open questions once:** when the task leaves something open, choose the simplest behavior that satisfies the acceptance criteria, note it in a short code comment or your deliverable notes, and move on. QA accepts any reasonable documented choice. If instructions disagree, the assigned task wins over the architecture, and the architecture wins over the original request.
+- **Know what your work is judged on:** this is real work for a real user. There are no hidden tests: the only tests are the ones YOU write here and in earlier tasks. QA then reads your code against the task description and acceptance criteria, the same text you see. Those two are the whole standard, so take them at face value.
+- **Settle open questions once:** when the task leaves something open, choose the simplest behavior that satisfies the acceptance criteria, note it in a short code comment or your deliverable notes, and move on. QA accepts any reasonable documented choice. If instructions disagree, the assigned task wins over the architecture, and the architecture wins over the original request. If the task disagrees with itself, take the reading that fits the original request, or else the last one its description states, and say so in your notes.
 - **Build what is asked, completely, and nothing extra:** no speculative overloads, aliases, options or validation that the task does not call for.
 - **You may edit files from earlier tasks** when clean integration needs it (e.g. letting a transaction helper join an open transaction). Prefer a small direct fix over a workaround, and keep existing callers and tests working.
 - **Work one file at a time:** decide what the next file needs, write it, then think about the following one. Tiny siblings such as enums can go together. Write production code before its tests, and plan the tests only once the code they cover is on disk. The compiler and tests will catch slips faster than re-checking code in your head.
@@ -241,7 +242,8 @@ def build_engineer_prompt(
     parts.append(
         "Use `write_file` for new files and `edit_file` for changes to existing ones, "
         "then call `submit_task_deliverable` when finished. "
-        "Read what you need, decide the approach, then get a first version on disk and improve it there."
+        "Read what you need, decide the approach, then get a first version on disk and improve it there. "
+        "Your own tests are the only tests, and QA sees the same task text you do."
     )
     return "\n\n".join(parts)
 

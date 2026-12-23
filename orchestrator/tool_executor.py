@@ -28,6 +28,11 @@ _RAN_TESTS_RE = re.compile(r"tests run:\s*[1-9]|\b[1-9]\d* (?:passed|passing)|ra
 _NO_TESTS_RE = re.compile(r"no tests ran|ran 0 tests|collected 0 items|tests run:\s*0\b|no test files|no tests? found", re.I)
 _ERROR_LINE_RE = re.compile(r"syntax error|Exception|Error:|\[ERROR\]|FAILURE|FAILED|error\[", re.I)
 _NOISE_RE = re.compile(r"\[Help |For more information|Re-run Maven|To see the full")
+# The Director arguing with itself inside a task ("tighter than ^? NO, define: ..."), which the Engineer then reopens
+_UNFINISHED_RE = re.compile(
+    r"\?\s*(?:NO\b|No\s*[—–:-])|\b(?i:settle(?:d)?(?: it)?(?: as)?:|on second thought|scratch that"
+    r"|actually,? (?:no|wait|let'?s|let me)\b)|[—–]\s*(?i:define:)"
+)
 
 
 @dataclass
@@ -49,6 +54,16 @@ def _misuse(text: str) -> ToolResult:
 
 def _failed(text: str) -> ToolResult:
     return ToolResult(f"ERROR: {text}", ok=False)
+
+
+def _task_text(task: DesignTask) -> str:
+    return "\n".join([task.description, *task.acceptance_criteria])
+
+
+def unfinished_wording(text: str) -> str:
+    """An excerpt around the first place where plan text still debates a decision, or ''."""
+    m = _UNFINISHED_RE.search(text)
+    return " ".join(text[max(0, m.start() - 80) : m.end() + 60].split()) if m else ""
 
 
 def is_test_command(command: str) -> bool:
@@ -298,7 +313,12 @@ class ToolExecutor:
         self.on_plan(self.plan)
         await self.note(f"\n[Tool] set_plan_overview('{title}') ✓")
         await self.emit("state")
-        return ToolResult(f"OK: overview set. Now call add_design_task for each task.")
+        if excerpt := unfinished_wording(self.plan.architecture):
+            return ToolResult(
+                f"The overview is saved, but its architecture still debates a decision: \"...{excerpt}...\". "
+                "Call set_plan_overview again with only the final decisions, then add the tasks."
+            )
+        return ToolResult("OK: overview set. Now call add_design_task for each task.")
 
     async def _add_design_task(self, args: dict[str, Any], final_turn: bool) -> ToolResult:
         title, description = as_text(args.get("title")).strip(), as_text(args.get("description")).strip()
@@ -320,9 +340,16 @@ class ToolExecutor:
         verb = "added" if existing is None else "replaced"
         await self.note(f"\n[Tool] add_design_task({task.id}: '{title}' · {len(task.target_files)} file(s)) ✓ {verb}")
         await self.emit("state")
+        if excerpt := unfinished_wording(_task_text(task)):
+            return ToolResult(
+                f"Task {task.id} is saved, but it still debates a decision: \"...{excerpt}...\". The Engineer would reopen "
+                f"that question. Call add_design_task again with id {task.id}: state only the final behavior, leave out the "
+                "options you rejected, and make every acceptance criterion agree with it."
+            )
         return ToolResult(
             f"OK: task {task.id} {verb}; the plan now has {len(self.plan.tasks)} task(s). "
-            "If any case in it still has two possible behaviors, call add_design_task again with the same id to settle it."
+            "If a case in it still has two possible behaviors, or a criterion disagrees with the description, "
+            "call add_design_task again with the same id and the corrected text."
         )
 
     # ── Completion ───────────────────────────────────────────────────────────
@@ -347,6 +374,16 @@ class ToolExecutor:
     async def _finalize_design_plan(self, args: dict[str, Any], final_turn: bool) -> ToolResult:
         if not self.plan.tasks:
             return _misuse("Add at least one task with add_design_task before calling finalize_design_plan.")
+        drafts = [f'{t.id}: "...{x}..."' for t in self.plan.tasks if (x := unfinished_wording(_task_text(t)))]
+        if drafts and (
+            pushback := self._challenge(
+                "unfinished_wording",
+                "These tasks still debate a decision instead of stating it:\n" + "\n".join(drafts)
+                + "\nCall add_design_task again for each one with only the final behavior, then finalize.",
+                final_turn,
+            )
+        ):
+            return pushback
         self.plan.title = self.plan.title or "Design Plan"
         self.plan.plan_finalized = True
         await self.note(f"\n[Tool] finalize_design_plan() ✓ {len(self.plan.tasks)} task(s) locked in")
