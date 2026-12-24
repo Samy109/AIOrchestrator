@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
-from .context import Message, char_share, clip_middle, compact, estimate_tokens, for_model, message_budget
+from .context import CHARS_PER_TOKEN, Message, char_share, clip_middle, compact, count_chars, for_model, measured_chars_per_token
 from .models import AgentRole, DesignPlan, FeedEntry, FileArtifact, utc_now_iso
 from .ollama_client import (
     ModelUnavailableError,
@@ -32,7 +32,6 @@ if TYPE_CHECKING:
 
 MAX_TURNS = {AgentRole.ENGINEER: 80, AgentRole.DIRECTOR: 60, AgentRole.QA: 40, AgentRole.REVIEW: 40}
 RETRY_DELAYS_SEC = (2.0, 6.0, 15.0)
-CHECKPOINT_AFTER_TURNS = 14
 MAX_WORKING_COMMANDS = 3
 
 
@@ -109,8 +108,8 @@ class AgentStep:
         self.turns = 0
         self.prompt_eval_sec = 0.0
         self.load_sec = 0.0
-        self.turns_since_refresh = 0
         self.turns_since_write = 0
+        self.chars_per_token: float = CHARS_PER_TOKEN
         self._thinking_turns = 0
         self._new_thinking_block = True
         self._thoughts: list[str] = []
@@ -162,13 +161,10 @@ class AgentStep:
             if self.role == AgentRole.QA and self.engine.force_approve_requested:
                 return self._result({"passed": True, "score": 100, "summary": "Force-approved by user."})
             await self._deliver_guidance()
-            await self._maybe_checkpoint(turns_left)
             tools = await self._apply_guards(turns_left)
 
             self.turns += 1
-            self.turns_since_refresh += 1
             self.turns_since_write += 1
-            self.executor.command_failed = False
             metrics = await self._generate(tools)
             if metrics is not None:
                 args = await self._handle_response(metrics, tools, final_turn=turns_left == 1)
@@ -214,30 +210,6 @@ class AgentStep:
             self.guidance.append(text)
             self._say(f"## LIVE USER GUIDANCE (Act on this immediately)\n{text}")
             await self.engine.note(f"\n[User Guidance] {text}")
-
-    async def _maybe_checkpoint(self, turns_left: int) -> None:
-        """Restart a long debugging loop from a clean context, but only right after a failed command."""
-        if (
-            self.role != AgentRole.ENGINEER
-            or not self.executor.command_failed
-            or self.turns_since_refresh < CHECKPOINT_AFTER_TURNS
-            or turns_left <= 4
-            or estimate_tokens(self.messages) <= message_budget(self.num_ctx) // 2
-        ):
-            return
-        self.turns_since_refresh = 0
-        self.executor.read_counts.clear()
-        cmd = self.executor.last_command
-        self._reset_messages(
-            "## Fresh-Context Checkpoint\n"
-            "Your earlier edit history was cleared to keep reasoning sharp. All your work is on disk.\n"
-            f"{self.executor.progress_note()}\n\n"
-            f"### Latest Command Failure (`{cmd.get('command', '')}` — exit {cmd.get('exit_code')})\n"
-            f"STDOUT:\n{cmd.get('stdout', '')[-3500:]}\nSTDERR:\n{cmd.get('stderr', '')[-1500:]}\n\n"
-            "Inspect only the failing lines with `read_file(path, start_line, end_line)`, fix them with `edit_file`, "
-            f"verify with `run_command`, then call `{self.required_tool}`."
-        )
-        await self.engine.note("\n[Context Hygiene] Refreshed working context after a build/test failure")
 
     async def _apply_guards(self, turns_left: int) -> list[dict[str, Any]]:
         """Append progress warnings and return the tools allowed this turn."""
@@ -315,6 +287,7 @@ class AgentStep:
         self.messages = compact(
             self.messages,
             self.num_ctx,
+            chars_per_token=self.chars_per_token,
             forget_read=lambda key: self.executor.read_counts.pop(key, None),
             progress_note=self.executor.progress_note(),
         )
@@ -339,6 +312,7 @@ class AgentStep:
             await self._strike(str(exc), "Model Error · Strike")
             self.strikes = self.max_failures  # Retrying the same model is pointless
         else:
+            self.chars_per_token = measured_chars_per_token(count_chars(self.messages), metrics.prompt_tokens) or self.chars_per_token
             self._record(metrics)
             return metrics
         return None
@@ -509,7 +483,8 @@ class AgentStep:
         self.tried.add(replacement)
         self.think = self.role_config.think
         self.strikes = 0
-        self.turns_since_write = self.turns_since_refresh = 0
+        self.turns_since_write = 0
+        self.chars_per_token = CHARS_PER_TOKEN
 
         tele = self.state.telemetry
         tele.fallback_from_model = failed

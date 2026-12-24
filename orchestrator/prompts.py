@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from typing import Optional
 
-from .context import char_share, clip
-from .models import DesignPlan, DesignTask, QAVerdict, ReviewVerdict, TaskStatus
+from .context import char_share, clip, code_block
+from .models import DesignPlan, DesignTask, FileArtifact, QAVerdict, ReviewVerdict, TaskStatus
 from .workspace import SCRIPT_LANGUAGES
 
 
@@ -89,14 +89,15 @@ Your job is to rigorously audit the Engineer's work for the current task against
 
 Available Tools:
 - `list_project_files`: Verify which files exist in the project folder.
-- `read_file`: Inspect the actual files written by the Engineer on disk.
+- `read_file`: Read files that are not already in front of you.
 - `search_in_files`: Cross-check imports, class names, and method signatures across the project.
 - `run_command`: Run the project's own build and test commands inside the project folder to objectively verify the Engineer's work.
 - `submit_qa_verdict`: REQUIRED — call this tool to submit your structured PASS/FAIL verdict (`passed`, `score`, `summary`, `issues`, `fix_instructions`).
 
 Guidelines:
-- Actively read the Engineer's written files using `read_file` and verify cross-file contracts (names, signatures, data formats) using `search_in_files`. Keep your reasoning concise and incremental across turns — do not re-summarize files you already audited.
+- **The task's files are already in your message,** exactly as they are on disk. Read other files only to check something this task relies on (names, signatures, data formats). Keep your reasoning concise and incremental across turns — do not re-summarize files you already audited.
 - Explicitly audit resources and stored data: everything opened is released, also on failure; a change made of several steps completes or is fully undone; types and precision match what is stored; every expected target file exists on disk with zero stubs or placeholders.
+- **What you are looking at:** a colleague's honest work. Nobody planted defects in it, there are no hidden tests and no expected verdict, and most work passes.
 - **You decide one thing:** whether the next task can build on this work, or whether it goes back. Going back costs about as much time as building it did, so it has to be worth it to the user. If a check finds nothing wrong, move on.
 - **FAIL only for a defect you can state concretely:**
   - an acceptance criterion is not met, or the code contradicts a statement in the task that has only one fair reading;
@@ -295,11 +296,25 @@ def build_engineer_prompt(
     return "\n\n".join(parts)
 
 
+def _whole_files(files: list[FileArtifact], limit: int) -> tuple[str, list[str]]:
+    """Complete files up to a size limit, and the paths of those that did not fit. Never part of a file."""
+    shown, left_out = [], []
+    for f in files:
+        block = f"### `{f.path}`\n{code_block(f.content, f.language)}"
+        if len(block) <= limit:
+            shown.append(block)
+            limit -= len(block)
+        else:
+            left_out.append(f.path)
+    return "\n\n".join(shown), left_out
+
+
 def build_qa_prompt(
     user_prompt: str,
     plan: DesignPlan,
     task: DesignTask,
-    engineer_output: str,
+    engineer_notes: str,
+    changed_files: list[str],
     iteration: int,
     num_ctx: int,
     previous_verdict: Optional[QAVerdict] = None,
@@ -314,23 +329,31 @@ def build_qa_prompt(
         f"**Files Written by Engineer**: {', '.join(f.path for f in task.current_files) or '(no files written)'}\n"
         f"**Acceptance Criteria**:\n{_bullets(task.acceptance_criteria, 'Meets task description cleanly.')}",
     ]
-    if previous_verdict and not previous_verdict.passed:
+    repeat = bool(previous_verdict and not previous_verdict.passed)
+    if repeat:
         parts.append(
-            "## Issues From the Previous QA Round\n"
+            "## This Is a Repeat Audit\n"
+            "You audited this whole task in the previous round and sent it back for these issues only:\n"
             f"{_bullets(previous_verdict.issues, previous_verdict.summary)}\n"
-            "Verify each one is fixed first. Then fail only for remaining or newly introduced real defects, "
-            "not for preferences you did not raise before."
+            f"**Files changed since then**: {', '.join(changed_files) or '(not recorded)'}\n"
+            "The rest was already checked. Check that each issue is fixed, that the changed files broke nothing, "
+            "and that the build and tests pass. Then submit."
         )
     parts += _guidance_section(user_guidance) + _commands_section(working_commands or [])
-    parts.append(
-        "## Engineer Deliverable to Audit\n"
-        + clip(
-            engineer_output,
-            char_share(num_ctx, 0.25),
-            "... [deliverable truncated; use read_file for the complete files on disk]",
-        )
+    parts.append(f"## Engineer's Notes\n{clip(engineer_notes, char_share(num_ctx, 0.04)) or '(none)'}")
+    first = {path.lower() for path in changed_files} if repeat else set()
+    shown, left_out = _whole_files(
+        sorted(task.current_files, key=lambda f: f.path.lower() not in first), char_share(num_ctx, 0.3)
     )
-    parts.append("Use `read_file` to inspect files on disk, then call `submit_qa_verdict` with your verdict.")
+    if shown:
+        parts.append(
+            "## The Task's Files\n"
+            "Copied from disk after the Engineer finished. This is their complete, current content, so reading them again "
+            f"shows nothing new.\n\n{shown}"
+        )
+    if left_out:
+        parts.append(f"**Not shown for length, read them with `read_file`**: {', '.join(left_out)}")
+    parts.append("Check the work, run the build and tests once, then call `submit_qa_verdict` with your verdict.")
     return "\n\n".join(parts)
 
 

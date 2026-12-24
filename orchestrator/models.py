@@ -227,6 +227,7 @@ class TaskRevision(BaseModel):
     cycle: int
     output_markdown: str
     files: list[FileArtifact] = Field(default_factory=list)
+    changed_files: list[str] = Field(default_factory=list)
     qa_verdict: Optional[QAVerdict] = None
     timestamp: str = Field(default_factory=utc_now_iso)
 

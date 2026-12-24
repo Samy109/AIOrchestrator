@@ -10,7 +10,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from .agent import AgentStep, RoleTurnResult
 from .coerce import as_bool, as_score, as_str_list, as_text
-from .context import char_share
+from .context import char_share, code_block
 from .models import (
     DONE_STATUSES,
     AgentRole,
@@ -49,13 +49,6 @@ log = logging.getLogger(__name__)
 
 EventCallback = Callable[[str, dict], Awaitable[None] | None]
 OVERVIEW_FILE = "DESIGN_OVERVIEW.md"
-
-
-def code_block(content: str, language: str = "") -> str:
-    """Fence content with more backticks than it contains, so nested Markdown cannot break out."""
-    longest = max((len(run) for run in re.findall(r"`{3,}", content)), default=2)
-    fence = "`" * (longest + 1)
-    return f"{fence}{language}\n{content}\n{fence}"
 
 
 def _qa_from_args(args: dict[str, Any], iteration: int) -> QAVerdict:
@@ -600,7 +593,14 @@ class OrchestratorEngine:
             if a.path not in body or a.content[:60] not in body
         ]
         task.current_output = body + "".join(sections)
-        task.revisions.append(TaskRevision(iteration=iteration, cycle=cycle, output_markdown=task.current_output))
+        task.revisions.append(
+            TaskRevision(
+                iteration=iteration,
+                cycle=cycle,
+                output_markdown=task.current_output,
+                changed_files=[a.path for a in res.artifacts],
+            )
+        )
         files = ", ".join(f"`{f.path}`" for f in task.current_files) or "none"
         self._add_feed(
             AgentRole.ENGINEER,
@@ -636,7 +636,8 @@ class OrchestratorEngine:
             user_prompt=self.state.prompt,
             plan=plan,
             task=task,
-            engineer_output=task.current_output,
+            engineer_notes=_without_file_contents(task),
+            changed_files=task.revisions[-1].changed_files if task.revisions else [],
             iteration=iteration,
             num_ctx=self._num_ctx(AgentRole.QA),
             previous_verdict=previous,

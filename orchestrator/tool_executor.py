@@ -110,8 +110,6 @@ class ToolExecutor:
         self.plan = DesignPlan(cycle=cycle)
         self.written: dict[str, FileArtifact] = {}
         self.read_counts: dict[ReadKey, int] = {}
-        self.last_command: dict[str, Any] = {}
-        self.command_failed = False  # Set by the most recent run_command
         self.failing_check = ""  # Last build/test command that failed and has not passed since
         self._failure_ran_tests = False
         self._error_signature: frozenset[str] = frozenset()
@@ -273,9 +271,7 @@ class ToolExecutor:
             max_output_chars=min(14_000, self.output_limit),
             cancel_event=self.cancel_event,
         )
-        self.command_failed = res["exit_code"] != 0
-        self.last_command = res
-        return await self._report_run("run_command", command, res, self.command_failed)
+        return await self._report_run("run_command", command, res, res["exit_code"] != 0)
 
     async def _run_script(self, args: dict[str, Any], final_turn: bool) -> ToolResult:
         language, code = as_text(args.get("language")).strip().lower(), as_text(args.get("code"))

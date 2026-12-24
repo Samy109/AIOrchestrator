@@ -9,23 +9,34 @@ Tool messages carry a private "_meta" dict (tool, path, range, command) that nev
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Callable, Optional
 
 Message = dict[str, Any]
 ReadKey = tuple[str, Optional[int], Optional[int]]
 
-CHARS_PER_TOKEN = 3  # Conservative for source code
+CHARS_PER_TOKEN = 3  # Conservative guess, used until the model has reported a real count
 _LOW_WATER = 0.6
 _NOTE_MARK = "\n\n## Progress So Far (earlier turns were condensed)\n"
 
 
-def estimate_tokens(messages: list[Message]) -> int:
+def count_chars(messages: list[Message]) -> int:
     chars = 0
     for m in messages:
         chars += len(m.get("content") or "") + len(m.get("thinking") or "")
         if m.get("tool_calls"):
             chars += len(json.dumps(m["tool_calls"], ensure_ascii=False))
-    return chars // CHARS_PER_TOKEN
+    return chars
+
+
+def estimate_tokens(messages: list[Message], chars_per_token: float = CHARS_PER_TOKEN) -> int:
+    return int(count_chars(messages) / chars_per_token)
+
+
+def measured_chars_per_token(chars: int, tokens: int) -> Optional[float]:
+    """The real ratio for this model and text. None if the count cannot cover the whole prompt."""
+    ratio = chars / tokens if tokens else 0.0
+    return ratio if 1.0 <= ratio <= 8.0 else None
 
 
 def message_budget(num_ctx: int) -> int:
@@ -53,6 +64,13 @@ def clip_middle(text: str, limit: int) -> str:
         return text
     head = limit // 4
     return f"{text[:head]}\n... [middle of output truncated] ...\n{text[-(limit - head):]}"
+
+
+def code_block(content: str, language: str = "") -> str:
+    """Fence content with more backticks than it contains, so nested Markdown cannot break out."""
+    longest = max((len(run) for run in re.findall(r"`{3,}", content)), default=2)
+    fence = "`" * (longest + 1)
+    return f"{fence}{language}\n{content}\n{fence}"
 
 
 def for_model(messages: list[Message]) -> list[Message]:
@@ -95,6 +113,7 @@ def compact(
     messages: list[Message],
     num_ctx: int,
     *,
+    chars_per_token: float = CHARS_PER_TOKEN,
     forget_read: Callable[[ReadKey], None] = lambda key: None,
     progress_note: str = "",
 ) -> list[Message]:
@@ -102,8 +121,11 @@ def compact(
 
     messages[0] (system) and messages[1] (task) always survive. forget_read is called for each read
     whose content is no longer visible, so the caller can allow it to be read again."""
+    def size(items: list[Message]) -> int:
+        return estimate_tokens(items, chars_per_token)
+
     high = message_budget(num_ctx)
-    if estimate_tokens(messages) <= high:
+    if size(messages) <= high:
         return messages
     low = int(high * _LOW_WATER)
     msgs = [dict(m) for m in messages]
@@ -112,25 +134,33 @@ def compact(
         if (key := _read_key(_meta(m))) is not None:
             forget_read(key)
 
+    def condense(items: list[Message]) -> None:
+        for m in items:
+            if m.get("role") == "tool" and len(m["content"]) > 1_200:
+                evict(m)
+                m["content"] = "[older tool output condensed; call the tool again if you need it]"
+
     _supersede_stale(msgs)
-    if estimate_tokens(msgs) <= low:
+    if size(msgs) <= low:
+        return msgs
+
+    # Tool output goes before reasoning: a file is read again in seconds, a decision takes minutes to work out again
+    condense(msgs[2:-14])
+    if size(msgs) <= low:
         return msgs
 
     for m in msgs[2:-8]:
         m.pop("thinking", None)
-    if estimate_tokens(msgs) <= low:
+    if size(msgs) <= low:
         return msgs
 
     # Prefer a generous recent window; shrink it only if the conversation still would not fit.
     for keep, target in ((14, low), (8, high), (4, high), (2, high)):
-        for m in msgs[2:-keep]:
-            if m.get("role") == "tool" and len(m["content"]) > 1_200:
-                evict(m)
-                m["content"] = "[older tool output condensed; call the tool again if you need it]"
-        if estimate_tokens(msgs) <= target:
+        condense(msgs[2:-keep])
+        if size(msgs) <= target:
             return msgs
         dropped = False
-        while len(msgs) - 2 > keep and estimate_tokens(msgs) > target:
+        while len(msgs) - 2 > keep and size(msgs) > target:
             evict(msgs.pop(2))
             while len(msgs) > 2 and msgs[2].get("role") == "tool":  # never orphan tool results
                 evict(msgs.pop(2))
@@ -138,12 +168,12 @@ def compact(
         if dropped and progress_note:
             base = msgs[1]["content"].split(_NOTE_MARK)[0]
             msgs[1]["content"] = base + _NOTE_MARK + progress_note
-        if estimate_tokens(msgs) <= high:
+        if size(msgs) <= high:
             return msgs
 
     # Even the last exchange is too big: clip its bodies.
     for m in msgs[2:]:
         m.pop("thinking", None)
         evict(m)
-        m["content"] = clip_middle(m.get("content") or "", high * CHARS_PER_TOKEN // 6)
+        m["content"] = clip_middle(m.get("content") or "", int(high * chars_per_token) // 6)
     return msgs

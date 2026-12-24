@@ -6,7 +6,7 @@ from typing import Optional
 
 from nicegui import ui
 
-from orchestrator.engine import code_block
+from orchestrator.context import code_block
 from orchestrator.workspace import WorkspaceManager
 
 

@@ -205,6 +205,11 @@ def _same_model(a: str, b: str) -> bool:
     return a == b or a.removesuffix(":latest") == b.removesuffix(":latest")
 
 
+# Tokens read per step when a model is split between GPU and system RAM. Each step has to bring the part that sits in RAM
+# to the GPU, so larger steps make that trip less often: 2.1x faster reading for a 95B model, at the same writing speed.
+SPLIT_MODEL_BATCH = 2048
+
+
 class OllamaClient:
     """Async client for the Ollama REST API, reusing one connection pool per event loop."""
 
@@ -212,6 +217,7 @@ class OllamaClient:
         self.base_url = ""
         self._ctx_cache: dict[str, int] = {}
         self._marks_cache: dict[str, Optional[tuple[str, str]]] = {}
+        self._batch_cache: dict[str, Optional[int]] = {}
         self._http: Optional[httpx.AsyncClient] = None
         self._http_loop: Optional[asyncio.AbstractEventLoop] = None
         self.set_base_url(base_url)
@@ -224,6 +230,7 @@ class OllamaClient:
             self.base_url = url
             self._ctx_cache.clear()
             self._marks_cache.clear()
+            self._batch_cache.clear()
 
     def _client(self) -> httpx.AsyncClient:
         loop = asyncio.get_running_loop()
@@ -309,13 +316,27 @@ class OllamaClient:
                 m.context_length = ctx
         return sorted((m for m in models if m.name), key=lambda m: m.name.lower())
 
-    async def list_running_models(self) -> list[str]:
+    async def _running(self) -> list[dict[str, Any]]:
         try:
             resp = await self._client().get(f"{self.base_url}/api/ps", timeout=3.0)
             resp.raise_for_status()
-            return [m["name"] for m in resp.json().get("models") or [] if m.get("name")]
+            return [m for m in resp.json().get("models") or [] if m.get("name")]
         except (httpx.HTTPError, ValueError):
             return []
+
+    async def list_running_models(self) -> list[str]:
+        return [m["name"] for m in await self._running()]
+
+    async def _batch_size(self, model: str) -> Optional[int]:
+        """The batch size to ask for, or None for Ollama's default. Known once Ollama has placed the model, and then
+        kept, because every change makes Ollama load the model again."""
+        if model not in self._batch_cache:
+            loaded = next((m for m in await self._running() if _same_model(m["name"], model)), None)
+            if loaded is None:
+                return None
+            on_gpu, total = int(loaded.get("size_vram") or 0), int(loaded.get("size") or 0)
+            self._batch_cache[model] = SPLIT_MODEL_BATCH if 0 < on_gpu < total else None
+        return self._batch_cache[model]
 
     async def unload_other_models(self, keep_model: str) -> list[str]:
         """Unload every other resident model and wait for its VRAM to be released."""
@@ -364,6 +385,8 @@ class OllamaClient:
                 "num_predict": int(num_ctx),  # Backstop against endless generation
             },
         }
+        if batch := await self._batch_size(model):
+            payload["options"]["num_batch"] = batch
         if tools:
             payload["tools"] = tools
         if schema:
