@@ -66,7 +66,7 @@ Available Tools:
 
 Guidelines:
 - ALWAYS inspect relevant existing files via `read_file` or `search_in_files` before referencing classes, types, schemas, or APIs from earlier tasks so everything compiles and integrates cleanly. When you need to inspect files first, call `list_project_files`/`read_file` immediately instead of writing a long design essay beforehand.
-- **What the task leaves open is yours to choose:** names, class layout, formatting, edge cases. Later tasks read your files and follow what you chose, so any clear choice is right. Your work is done when it does what the task says, builds, and passes the tests you write for it. A QA colleague then reads it next to the same task text.
+- **How your work is judged:** there are no hidden tests. The only tests are the ones you write here and the ones already in the project. QA then reads your code next to the same task text you see, and later tasks read your files and use the names you chose. So where the task leaves a name, a layout or a detail open, any clear choice is right.
 - **Settle open questions once:** when the task leaves something open, choose the simplest behavior that satisfies the acceptance criteria, note it in a short code comment or your deliverable notes, and move on. QA accepts any reasonable documented choice. If instructions disagree, the assigned task wins over the architecture, and the architecture wins over the original request. If the task disagrees with itself, take the reading that fits the original request, or else the last one its description states, and say so in your notes.
 - **Build what is asked, completely, and nothing extra:** no speculative overloads, aliases, options or validation that the task does not call for.
 - **You may edit files from earlier tasks** when clean integration needs it (e.g. a shared helper that needs one more case). Prefer a small direct fix over a workaround, and keep existing callers and tests working.
@@ -290,7 +290,7 @@ def build_engineer_prompt(
         "Use `write_file` for new files and `edit_file` for changes to existing ones, "
         "then call `submit_task_deliverable` when finished. "
         "Read what you need, decide the approach, then get a first version on disk and improve it there. "
-        "Where the task leaves something open, pick one clear answer and move on: later tasks follow your files."
+        "Your own tests are the only tests. Where the task leaves something open, pick one clear answer: later tasks follow your files."
     )
     return "\n\n".join(parts)
 

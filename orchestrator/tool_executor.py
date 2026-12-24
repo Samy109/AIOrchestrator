@@ -38,7 +38,7 @@ _VARYING_RE = re.compile(r"\b[0-9a-f]*\d[0-9a-f.:,]*", re.I)  # Line numbers, ti
 
 _CHECK_PLANS_FROM = 3  # Smaller plans have little to contradict
 _PLAN_CHECK = """The plan is saved but not handed off yet. Check it once against these points:
-1. Every task states only the final behavior: no open question, rejected option or change of mind.
+1. Reread the text of every task as you sent it. It states only the final behavior. Where it asks a question and then answers it, names a rejected option or changes its mind, send it again with only the answer.
 2. Work through every example, expected result and expected structure in the tasks. Each must give exactly what the user asked for and agree with the rule stated next to it.
 3. Compare each task with the architecture and with the tasks that use its work: same names, signatures, formats and behavior.
 4. For each pitfall in your guidelines that this project touches, make sure the task that builds that part states the required behavior.
