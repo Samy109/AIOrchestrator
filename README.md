@@ -80,3 +80,7 @@ Every source used is listed in the exported design.
 ## Safety
 
 Commands run with your own user account. The rules above make misuse much harder, but this is **not a sandbox**: code that agents write into the project runs when it is built or tested, and it can use the network. The limits on inline scripts stop straying and known tricks, not code built to break out of its own process. A page can also simply be wrong, and packages from official registries can be malicious. Turn commands off in *Settings*, or use a virtual machine, for work you do not trust.
+
+## License
+
+[MIT](LICENSE).
