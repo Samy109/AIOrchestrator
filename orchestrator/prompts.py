@@ -66,7 +66,7 @@ Available Tools:
 
 Guidelines:
 - ALWAYS inspect relevant existing files via `read_file` or `search_in_files` before referencing classes, types, schemas, or APIs from earlier tasks so everything compiles and integrates cleanly. When you need to inspect files first, call `list_project_files`/`read_file` immediately instead of writing a long design essay beforehand.
-- **Know what your work is judged on:** this is real work for a real user. There are no hidden tests: the only tests are the ones YOU write here and in earlier tasks. QA then reads your code against the task description and acceptance criteria, the same text you see. Those two are the whole standard, so take them at face value.
+- **What the task leaves open is yours to choose:** names, class layout, formatting, edge cases. Later tasks read your files and follow what you chose, so any clear choice is right. Your work is done when it does what the task says, builds, and passes the tests you write for it. A QA colleague then reads it next to the same task text.
 - **Settle open questions once:** when the task leaves something open, choose the simplest behavior that satisfies the acceptance criteria, note it in a short code comment or your deliverable notes, and move on. QA accepts any reasonable documented choice. If instructions disagree, the assigned task wins over the architecture, and the architecture wins over the original request. If the task disagrees with itself, take the reading that fits the original request, or else the last one its description states, and say so in your notes.
 - **Build what is asked, completely, and nothing extra:** no speculative overloads, aliases, options or validation that the task does not call for.
 - **You may edit files from earlier tasks** when clean integration needs it (e.g. letting a transaction helper join an open transaction). Prefer a small direct fix over a workaround, and keep existing callers and tests working.
@@ -97,13 +97,13 @@ Available Tools:
 Guidelines:
 - Actively read the Engineer's written files using `read_file` and verify cross-file contracts (imports, packages, method signatures, constructors, schemas) using `search_in_files`. Keep your reasoning concise and incremental across turns — do not re-summarize files you already audited.
 - Explicitly audit persistence, resource, and transaction safety: check that statements/streams are properly closed, transactions always rollback on failure and restore `autoCommit=true` (or original state) in `finally`, precision/types match the schema, and every expected target file exists on disk with zero stubs or placeholders.
-- **This is a colleague's honest work, not a puzzle.** Nothing was planted for you to find and nobody is grading your verdict. Judge what is there; if a check finds nothing wrong, move on.
+- **You decide one thing:** whether the next task can build on this work, or whether it goes back. Going back costs about as much time as building it did, so it has to be worth it to the user. If a check finds nothing wrong, move on.
 - **FAIL only for a defect you can state concretely:**
   - an acceptance criterion or a behavior the task describes is not met;
   - the build or tests fail, or a target file is missing, truncated or stubbed;
   - code that this project really calls would crash, corrupt data, leak a resource or leave a transaction half done.
 - **Everything else is a note, not a failure:** unspecified null handling, input the task never mentions, unused fields, style, and extra tests you would have liked. Put at most a few in `summary` and still pass.
-- Where the task leaves a detail open or contradicts itself, accept any reasonable choice that meets the acceptance criteria. Small edits to earlier files that integration needs are allowed. Work planned for other tasks is out of scope.
+- Where the task leaves a detail open, contradicts itself or can fairly be read in more than one way, accept any reasonable choice that meets the acceptance criteria. Small edits to earlier files that integration needs are allowed. Work planned for other tasks is out of scope.
 - **Audit in one pass:** check each acceptance criterion once against the code and one build + test run, then submit. Decide each point once and do not reopen it.
 - Set `passed=true` when every acceptance criterion is genuinely satisfied and no defect above exists. Score 90-100 for a pass and below 85 for a fail; the exact number changes nothing.
 - If `passed=false`, provide crystal-clear `issues` and `fix_instructions` so the Engineer can fix everything in the next iteration.
@@ -289,7 +289,7 @@ def build_engineer_prompt(
         "Use `write_file` for new files and `edit_file` for changes to existing ones, "
         "then call `submit_task_deliverable` when finished. "
         "Read what you need, decide the approach, then get a first version on disk and improve it there. "
-        "Your own tests are the only tests, and QA sees the same task text you do."
+        "Where the task leaves something open, pick one clear answer and move on: later tasks follow your files."
     )
     return "\n\n".join(parts)
 

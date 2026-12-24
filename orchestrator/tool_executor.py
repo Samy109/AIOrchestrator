@@ -46,6 +46,11 @@ _PLAN_CHECK = """The plan is saved but not handed off yet. Check it once against
 3. For each pitfall in your guidelines that this project touches, make sure the task that builds that part states the required behavior.
 Call add_design_task again, with the same id and the full corrected task, only for tasks that are wrong or miss something. Then call finalize_design_plan. If nothing is wrong, call it right away."""
 
+_FAIL_CHECK = """This FAIL is not recorded yet. Sort each issue once, from what you have already read:
+A. It breaks a listed acceptance criterion or a statement in the task that has only one fair reading, or it makes this project crash, lose data or give the user a wrong result.
+B. The task can fairly be read in a way that fits the code, or the task does not mention it, or your fix would not make the result better for the user.
+If any A is left, submit again with passed=false and only the A issues. If all are B, submit with passed=true and mention them briefly in `summary`."""
+
 
 @dataclass
 class ToolResult:
@@ -478,6 +483,10 @@ class ToolExecutor:
         return ToolResult("Accepted.", complete=True, args={**args, flag: positive})
 
     async def _submit_qa_verdict(self, args: dict[str, Any], final_turn: bool) -> ToolResult:
+        if as_bool(args.get("passed")) is False and not self.failing_check and not final_turn and "fail_check" not in self._challenged:
+            self._challenged.add("fail_check")
+            await self.note("\n[QA Check] Confirming that each issue is worth sending the task back")
+            return ToolResult(_FAIL_CHECK)
         return await self._submit_verdict(args, final_turn, "passed", ("PASS", "FAIL"))
 
     async def _submit_design_review(self, args: dict[str, Any], final_turn: bool) -> ToolResult:
