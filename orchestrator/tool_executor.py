@@ -11,45 +11,38 @@ from .context import ReadKey, tool_output_limit
 from .models import AgentRole, DesignPlan, DesignTask, FileArtifact, OrchestratorConfig
 from .registries import LookupFailed
 from .research import Researcher
-from .safety import filter_lines, inline_script
+from .safety import BUILD_TOOLS, filter_lines, hides_result, inline_script
 from .workspace import WorkspaceManager, check_syntax
 
 Note = Callable[[str], Awaitable[None]]
 Emit = Callable[..., Awaitable[None]]
 
-_RUNNERS = r"mvnw?|gradlew?|npm|pnpm|yarn|bun|cargo|go|dotnet|make"
-_TEST_RE = re.compile(
-    rf"\b(?:pytest|unittest|tox|jest|vitest|mocha|ctest)\b|\b(?:{_RUNNERS})\b[^&|\n]*\btest\b(?!-)", re.I
-)
+# An allowed build tool with a goal such as `test` or `build`, or a tool that does nothing else
+_TOOLS = "|".join(re.escape(t) for t in sorted(BUILD_TOOLS, key=len, reverse=True))
+_GOAL = rf"(?<![\w.-])(?:{_TOOLS})(?![\w+-])[^&|\n]*[\s:]"
+_TEST_RE = re.compile(rf"\b(?:pytest|unittest|tox|jest|vitest|mocha|ctest|rspec|phpunit)\b|{_GOAL}test(?=[\s:]|$)", re.I)
 _BUILD_RE = re.compile(
-    rf"\b(?:javac|tsc|py_compile|compileall|msbuild)\b"
-    rf"|\b(?:{_RUNNERS})\b[^&|\n]*\b(?:build|compile|test-compile|package|verify|install|check|vet|clippy|lint)\b",
+    r"(?<![\w.-])(?:javac|kotlinc|scalac|tsc|rustc|gcc|g\+\+|clang|clang\+\+|msbuild|ninja|mypy|py_compile|compileall)(?![\w+-])"
+    rf"|{_GOAL}(?:build|compile|test-compile|package|verify|install|check|vet|clippy|lint)(?=[\s:]|$)",
     re.I,
 )
-_NOT_A_CHECK_RE = re.compile(r"\b(?:pip3?|npm|pnpm|yarn|uv|poetry)\s+(?:install|add|i|ci)\b|--version|--collect-only|--help", re.I)
+_NOT_A_CHECK_RE = re.compile(
+    r"\b(?:pip3?|npm|pnpm|yarn|bun|uv|poetry|composer|bundle)\s+(?:install|add|i|ci)\b|--version|--collect-only|--help", re.I
+)
 _RAN_TESTS_RE = re.compile(r"tests run:\s*[1-9]|\b[1-9]\d* (?:passed|passing)|ran [1-9]\d* tests?", re.I)
 _NO_TESTS_RE = re.compile(r"no tests ran|ran 0 tests|collected 0 items|tests run:\s*0\b|no test files|no tests? found", re.I)
 # Text here came from the internet, through a package manager
 _INSTALLED_RE = re.compile(r"(?:^|/)(?:node_modules|site-packages|vendor|\.venv|venv)/")
-_ERROR_LINE_RE = re.compile(r"syntax error|Exception|Error:|\[ERROR\]|FAILURE|FAILED|error\[", re.I)
-_NOISE_RE = re.compile(r"\[Help |For more information|Re-run Maven|To see the full")
-# The Director arguing with itself inside a task ("tighter than ^? NO, define: ..."), which the Engineer then reopens
-_UNFINISHED_RE = re.compile(
-    r"\?\s*(?:NO\b|No\s*[—–:-])|\b(?i:settle(?:d)?(?: it)?(?: as)?:|on second thought|scratch that"
-    r"|actually,? (?:no|wait|let'?s|let me)\b)|[—–]\s*(?i:define:)"
-)
+_ERROR_LINE_RE = re.compile(r"syntax error|exception|error:|\[error\]|failure|failed|error\[|fatal|panic", re.I)
+_VARYING_RE = re.compile(r"\b[0-9a-f]*\d[0-9a-f.:,]*", re.I)  # Line numbers, times and addresses
 
 _CHECK_PLANS_FROM = 3  # Smaller plans have little to contradict
-_PLAN_CHECK = """The plan is saved but not handed off yet. Check it once against these three points:
-1. Work through every example, expected result and expected structure in the tasks. Each must give exactly what the user asked for and agree with the rule stated next to it.
-2. Compare each task with the architecture and with the tasks that use its work: same names, signatures, formats and behavior.
-3. For each pitfall in your guidelines that this project touches, make sure the task that builds that part states the required behavior.
+_PLAN_CHECK = """The plan is saved but not handed off yet. Check it once against these points:
+1. Every task states only the final behavior: no open question, rejected option or change of mind.
+2. Work through every example, expected result and expected structure in the tasks. Each must give exactly what the user asked for and agree with the rule stated next to it.
+3. Compare each task with the architecture and with the tasks that use its work: same names, signatures, formats and behavior.
+4. For each pitfall in your guidelines that this project touches, make sure the task that builds that part states the required behavior.
 Call add_design_task again, with the same id and the full corrected task, only for tasks that are wrong or miss something. Then call finalize_design_plan. If nothing is wrong, call it right away."""
-
-_FAIL_CHECK = """This FAIL is not recorded yet. Sort each issue once, from what you have already read:
-A. It breaks a listed acceptance criterion or a statement in the task that has only one fair reading, or it makes this project crash, lose data or give the user a wrong result.
-B. The task can fairly be read in a way that fits the code, or the task does not mention it, or your fix would not make the result better for the user.
-If any A is left, submit again with passed=false and only the A issues. If all are B, submit with passed=true and mention them briefly in `summary`."""
 
 
 @dataclass
@@ -71,16 +64,6 @@ def _misuse(text: str) -> ToolResult:
 
 def _failed(text: str) -> ToolResult:
     return ToolResult(f"ERROR: {text}", ok=False)
-
-
-def _task_text(task: DesignTask) -> str:
-    return "\n".join([task.description, *task.acceptance_criteria])
-
-
-def unfinished_wording(text: str) -> str:
-    """An excerpt around the first place where plan text still debates a decision, or ''."""
-    m = _UNFINISHED_RE.search(text)
-    return " ".join(text[max(0, m.start() - 80) : m.end() + 60].split()) if m else ""
 
 
 def is_test_command(command: str) -> bool:
@@ -131,7 +114,8 @@ class ToolExecutor:
         self.command_failed = False  # Set by the most recent run_command
         self.failing_check = ""  # Last build/test command that failed and has not passed since
         self._failure_ran_tests = False
-        self._error_signature = ""
+        self._error_signature: frozenset[str] = frozenset()
+        self._error_line = ""
         self._error_streak = 0
         self._challenged: set[str] = set()
 
@@ -276,6 +260,12 @@ class ToolExecutor:
             return _misuse("run_command requires 'command'.")
         if script := inline_script(command):
             return await self._run_script({"language": script[0], "code": script[1]}, final_turn)
+        if hides_result(command, is_check_command):
+            await self.note(f"\n[Tool] run_command('{command}') ✗ would hide the result")
+            return _failed(
+                "Not run: a pipe, a redirect or a following command would hide whether this build or test passed. "
+                "Run it by itself, or last after `&&`. All output is captured, and long output is shortened for you."
+            )
         await self.note(f"\n[Tool] run_command('{command}') running...")
         res = await self.workspace.run_command(
             command,
@@ -283,8 +273,7 @@ class ToolExecutor:
             max_output_chars=min(14_000, self.output_limit),
             cancel_event=self.cancel_event,
         )
-        # Piped commands can hide Maven's exit code
-        self.command_failed = res["exit_code"] != 0 or "BUILD FAILURE" in f"{res['stdout']}\n{res['stderr']}"
+        self.command_failed = res["exit_code"] != 0
         self.last_command = res
         return await self._report_run("run_command", command, res, self.command_failed)
 
@@ -309,7 +298,7 @@ class ToolExecutor:
         nudge = await self._assess(command, f"{res['stdout']}\n{res['stderr']}", failed)
 
         status = "timed out" if res["timed_out"] else f"exit {res['exit_code']}"
-        error_line = self._error_signature if failed else ""
+        error_line = self._error_line if failed else ""
         await self.note(
             f"[Tool] {tool} {'✗' if failed else '✓'} {status} ({res['elapsed_sec']}s)"
             + (f" | {error_line[:140]}" if error_line else "")
@@ -328,22 +317,24 @@ class ToolExecutor:
             if is_check_command(command):
                 self.failing_check = command
                 self._failure_ran_tests = bool(_RAN_TESTS_RE.search(blob))
-            lines = [ln.strip() for ln in blob.splitlines() if ln.strip() and not _NOISE_RE.search(ln)]
-            signature = next((ln for ln in lines if _ERROR_LINE_RE.search(ln)), lines[-1] if lines else "")[:160]
+            lines = [ln.strip() for ln in blob.splitlines() if ln.strip()]
+            errors = [ln for ln in lines if _ERROR_LINE_RE.search(ln)] or lines[-1:]
+            signature = frozenset(_VARYING_RE.sub("#", ln) for ln in errors)
             self._error_streak = self._error_streak + 1 if signature and signature == self._error_signature else 1
             self._error_signature = signature
+            self._error_line = errors[0][:160] if errors else ""
             if self._error_streak < 3:
                 return ""
             self._error_streak = 0
             await self.note("\n[Blind-Spot Check] Same error 3x — nudging model to re-audit the root cause")
             return (
-                f"[BLIND-SPOT CHECK] You have hit the same error 3 times in a row:\n`{signature}`\n"
+                f"[BLIND-SPOT CHECK] You have hit the same error 3 times in a row:\n`{self._error_line}`\n"
                 "Stop assuming the code looks valid. Re-read the exact failing statement character by character "
                 "(brackets, quotes, commas, types, imports), consider that your diagnosis of the cause is wrong, "
                 "and fix the root cause directly instead of writing diagnostic scripts."
             )
 
-        self._error_signature = ""
+        self._error_signature = frozenset()
         self._error_streak = 0
         if not is_check_command(command):
             return ""
@@ -377,11 +368,6 @@ class ToolExecutor:
         self.on_plan(self.plan)
         await self.note(f"\n[Tool] set_plan_overview('{title}') ✓")
         await self.emit("state")
-        if excerpt := unfinished_wording(self.plan.architecture):
-            return ToolResult(
-                f"The overview is saved, but its architecture still debates a decision: \"...{excerpt}...\". "
-                "Call set_plan_overview again with only the final decisions, then add the tasks."
-            )
         return ToolResult("OK: overview set. Now call add_design_task for each task.")
 
     async def _add_design_task(self, args: dict[str, Any], final_turn: bool) -> ToolResult:
@@ -404,12 +390,6 @@ class ToolExecutor:
         verb = "added" if existing is None else "replaced"
         await self.note(f"\n[Tool] add_design_task({task.id}: '{title}' · {len(task.target_files)} file(s)) ✓ {verb}")
         await self.emit("state")
-        if excerpt := unfinished_wording(_task_text(task)):
-            return ToolResult(
-                f"Task {task.id} is saved, but it still debates a decision: \"...{excerpt}...\". The Engineer would reopen "
-                f"that question. Call add_design_task again with id {task.id}: state only the final behavior, leave out the "
-                "options you rejected, and make every acceptance criterion agree with it."
-            )
         return ToolResult(
             f"OK: task {task.id} {verb}; the plan now has {len(self.plan.tasks)} task(s). "
             "If a case in it still has two possible behaviors, or a criterion disagrees with the description, "
@@ -438,16 +418,6 @@ class ToolExecutor:
     async def _finalize_design_plan(self, args: dict[str, Any], final_turn: bool) -> ToolResult:
         if not self.plan.tasks:
             return _misuse("Add at least one task with add_design_task before calling finalize_design_plan.")
-        drafts = [f'{t.id}: "...{x}..."' for t in self.plan.tasks if (x := unfinished_wording(_task_text(t)))]
-        if drafts and (
-            pushback := self._challenge(
-                "unfinished_wording",
-                "These tasks still debate a decision instead of stating it:\n" + "\n".join(drafts)
-                + "\nCall add_design_task again for each one with only the final behavior, then finalize.",
-                final_turn,
-            )
-        ):
-            return pushback
         if len(self.plan.tasks) >= _CHECK_PLANS_FROM and "plan_check" not in self._challenged and not final_turn:
             self._challenged.add("plan_check")
             await self.note("\n[Plan Check] Looking for contradictions and missed pitfalls before the hand-off")
@@ -483,10 +453,6 @@ class ToolExecutor:
         return ToolResult("Accepted.", complete=True, args={**args, flag: positive})
 
     async def _submit_qa_verdict(self, args: dict[str, Any], final_turn: bool) -> ToolResult:
-        if as_bool(args.get("passed")) is False and not self.failing_check and not final_turn and "fail_check" not in self._challenged:
-            self._challenged.add("fail_check")
-            await self.note("\n[QA Check] Confirming that each issue is worth sending the task back")
-            return ToolResult(_FAIL_CHECK)
         return await self._submit_verdict(args, final_turn, "passed", ("PASS", "FAIL"))
 
     async def _submit_design_review(self, args: dict[str, Any], final_turn: bool) -> ToolResult:

@@ -33,18 +33,18 @@ Available Tools:
 - `finalize_design_plan`: Step 3 (REQUIRED) — call this after adding all tasks to hand the plan off to the Engineer.
 
 Guidelines:
-- Scale task decomposition to match the TRUE complexity of the request — add as many cohesive, dependency-ordered tasks as needed (e.g. build/config → domain models → database/schema + core DAOs → remaining DAOs + persistence tests → services → engines → UI views → reports/exports → integration tests).
+- Scale task decomposition to match the TRUE complexity of the request — add as many cohesive, dependency-ordered tasks as needed (e.g. project setup → core types → storage → logic → interface → end-to-end checks).
 - **Keep every task micro-scoped (1–3 production files + 1 focused test file max).** Never bundle 3+ services or 6+ files into a single task — small, atomic tasks prevent context rot and keep accuracy near 100% from Task 1 through Task 30.
-- **One unified, incremental harness & strict bottom-up dependency order:** Plan ONE clean, cohesive application skeleton and ONE shared test harness/fixture layout upfront (e.g. a single shared test helper/base under `src/test/...` or `tests/...`) that every subsequent task builds directly onto. NEVER schedule a task whose code or tests import/reference a class or module that hasn't been created in an earlier task (or in that same task's `target_files`).
-- Define explicit, contract-first `architecture` (exact package/module layout, shared data models/DTOs, database schema & column types, centralized transaction/resource helpers, key interfaces, and naming conventions) so every downstream task integrates cleanly with zero mismatched signatures or imports.
+- **One unified, incremental harness & strict bottom-up dependency order:** Plan ONE clean, cohesive application skeleton and ONE shared test harness/fixture layout upfront (one shared test helper, kept where this kind of project keeps its tests) that every subsequent task builds directly onto. NEVER schedule a task whose code or tests import/reference a class or module that hasn't been created in an earlier task (or in that same task's `target_files`).
+- Define explicit, contract-first `architecture` (exact file and module layout, shared types, stored data formats, shared helpers, key interfaces, and naming conventions) so every downstream task integrates cleanly with zero mismatched signatures or imports.
 - **Choose libraries on purpose.** Before `set_plan_overview`, go through every major part of the project: file formats, storage, each complex component, and the visual theme of any interface (a toolkit is not a theme, and default styling often looks dated). For each, pick the standard library, an established third-party library, or your own code. Do not hand-build what an established library already does well, and do not add one for something small. Respect any limits the user set, and check that it fits the runtime version and license.
 - Every task MUST have clear, measurable `acceptance_criteria` and exact relative `target_files` so QA can objectively PASS or FAIL it.
 - **Decide first, then write the task.** Weigh the options in your reasoning. The task itself is a finished specification: it states only the final behavior, never a question, a rejected option or a change of mind. The Engineer takes every word literally.
 - **Leave the Engineer nothing to guess.** Each task description must state the answer for everything that has more than one reasonable one:
-  - Exact public signatures, including checked exceptions, and what each method returns.
-  - What happens on invalid, null, missing or duplicate input: reject everything, skip that item, or throw which exception. State ONE behavior per case.
-  - Which layer validates and which layer opens the transaction. If a method calls another that opens its own transaction, say how they combine (e.g. the shared helper joins a transaction that is already open).
-  - Only name a dependency (e.g. a DAO to construct) if the task really uses it.
+  - Exact public signatures: what each one takes, what it returns, and how it reports a failure.
+  - What happens on invalid, null, missing or duplicate input: reject everything, skip that item, or fail with which error. State ONE behavior per case.
+  - Which part validates, and which part owns a change made of several steps. If one operation calls another that also owns such a change, say how they combine.
+  - Only name a dependency if the task really uses it.
   - Exact formats where they matter: headers, line endings, message prefixes, rounding.
 - **No contradictions.** The description, acceptance criteria, architecture and user request must agree. Work every example, expected result and expected structure through step by step, and keep it only if it gives exactly what the user asked for: a wrong example is worse than none. For example, never ask for "save all valid rows" and "all-or-nothing" without saying what happens when some rows are invalid. If a later task needs an earlier file changed, list that file in its `target_files`.
 - **Plan for the usual pitfalls.** {PITFALLS} Put the required behavior in the task that builds that part, and in its acceptance criteria where it can be checked.
@@ -61,7 +61,7 @@ Available Tools:
 - `search_in_files`: Search across the project for existing symbols, interfaces, or contracts before referencing them.
 - `write_file`: Create new files or write complete files directly in the project folder (never use placeholders or '... rest of code ...').
 - `edit_file`: Make fast, surgical targeted replacements in existing files instead of rewriting large files from scratch. The `target` must be unique in the file.
-- `run_command`: Run build/compile/test commands (e.g. `mvn -B test-compile`, `mvn -B test`, `pytest`) inside the project folder to verify your code actually compiles and passes tests before handing off. Avoid `-q` when debugging failures so full error/stack-trace output is visible immediately.
+- `run_command`: Run the project's own build, compile and test commands inside the project folder to verify your code actually works before handing off. Leave normal output on: quiet options hide the reason for a failure.
 - `submit_task_deliverable`: REQUIRED — call this tool once you have written all required files to hand off your completed work to QA.
 
 Guidelines:
@@ -69,16 +69,16 @@ Guidelines:
 - **What the task leaves open is yours to choose:** names, class layout, formatting, edge cases. Later tasks read your files and follow what you chose, so any clear choice is right. Your work is done when it does what the task says, builds, and passes the tests you write for it. A QA colleague then reads it next to the same task text.
 - **Settle open questions once:** when the task leaves something open, choose the simplest behavior that satisfies the acceptance criteria, note it in a short code comment or your deliverable notes, and move on. QA accepts any reasonable documented choice. If instructions disagree, the assigned task wins over the architecture, and the architecture wins over the original request. If the task disagrees with itself, take the reading that fits the original request, or else the last one its description states, and say so in your notes.
 - **Build what is asked, completely, and nothing extra:** no speculative overloads, aliases, options or validation that the task does not call for.
-- **You may edit files from earlier tasks** when clean integration needs it (e.g. letting a transaction helper join an open transaction). Prefer a small direct fix over a workaround, and keep existing callers and tests working.
+- **You may edit files from earlier tasks** when clean integration needs it (e.g. a shared helper that needs one more case). Prefer a small direct fix over a workaround, and keep existing callers and tests working.
 - **Work one file at a time:** decide what the next file needs, write it, then think about the following one. Tiny siblings such as enums can go together. Write production code before its tests, and plan the tests only once the code they cover is on disk. The compiler and tests will catch slips faster than re-checking code in your head.
 - **Draft in the file, not in your reasoning.** Reasoning is for decisions: structure, behavior, tricky cases. The moment you would write out actual code, put it in the file instead. A file is a draft: `edit_file` changes it cheaply, the compiler checks it for free, and code written in your reasoning has to be written all over again. For a large file such as a screen or a parser, write a working first version, compile, then refine it with edits.
 - **Build on your earlier reasoning:** it stays in context, so continue from the decisions you already made.
 - **Submit once green:** when all `target_files` are written, the acceptance criteria are met and the build + tests pass, call `submit_task_deliverable` on the next turn.
 - **Keep the project root spotless & build onto ONE unified harness:**
-  - NEVER redirect command output to temporary log files (e.g. do NOT use `> tc.log`, `> compile.log`, `> t.log`) and do NOT create temporary diagnostic scripts (e.g. `DiagTest.java`, `target/*.py`) — `run_command` already captures full `stdout` and `stderr` directly.
+  - Do not create throwaway files or one-off diagnostic programs. `run_command` already captures all output.
   - Always extend the project's single cohesive architecture and shared test harness cleanly in its proper source/test directories rather than creating ad-hoc throwaway files.
-- **Verify and batch-fix efficiently:** Run compile/tests directly via `run_command` (without `-q` on failures, and without file redirections) once your task's files are written. If errors occur, inspect exact line numbers with `read_file(path, start_line, end_line)`, re-check exact syntax (parentheses, quotes, commas, types, imports) instead of assuming code "looks valid", and fix ALL reported errors via `edit_file` before re-running.
-- Enforce strict resource, persistence, and transaction hygiene: always close statements/streams/connections via language-native resource blocks (`try-with-resources`, `with`, `defer`, `using`); whenever toggling transaction state (e.g. `autoCommit=false`, locks, or multi-step writes), ALWAYS commit on success, rollback on exception, and restore prior state in a `finally` block (or centralize in one `inTransaction(...)` helper); preserve exact precision for money/decimals/dates consistently across persistence and domain layers.
+- **Verify and batch-fix efficiently:** Run compile/tests directly via `run_command` once your task's files are written. If errors occur, inspect exact line numbers with `read_file(path, start_line, end_line)`, re-check exact syntax (parentheses, quotes, commas, types, imports) instead of assuming code "looks valid", and fix ALL reported errors via `edit_file` before re-running.
+- Handle resources and stored data strictly: release everything you open, also when something fails, with the construct the language has for it. A change made of several steps either completes or is fully undone, and leaves shared state as it found it. Keep numbers, money and dates exact all the way from storage to screen.
 - Produce complete, production-quality, edge-case-safe deliverables with zero TODOs, stubs, or omitted sections, and verify every required `target_files` path is written via `write_file` before calling `submit_task_deliverable`.
 - When revising after QA feedback, read the affected files, fix EVERY single issue via `edit_file`/`write_file`, verify with `run_command`, and call `submit_task_deliverable`.
 - You MUST finish by calling `submit_task_deliverable` using native tool calling."""
@@ -91,19 +91,19 @@ Available Tools:
 - `list_project_files`: Verify which files exist in the project folder.
 - `read_file`: Inspect the actual files written by the Engineer on disk.
 - `search_in_files`: Cross-check imports, class names, and method signatures across the project.
-- `run_command`: Run compile or test commands (e.g. `mvn test`, `pytest`) inside the project folder to objectively verify the Engineer's work builds and passes.
+- `run_command`: Run the project's own build and test commands inside the project folder to objectively verify the Engineer's work.
 - `submit_qa_verdict`: REQUIRED — call this tool to submit your structured PASS/FAIL verdict (`passed`, `score`, `summary`, `issues`, `fix_instructions`).
 
 Guidelines:
-- Actively read the Engineer's written files using `read_file` and verify cross-file contracts (imports, packages, method signatures, constructors, schemas) using `search_in_files`. Keep your reasoning concise and incremental across turns — do not re-summarize files you already audited.
-- Explicitly audit persistence, resource, and transaction safety: check that statements/streams are properly closed, transactions always rollback on failure and restore `autoCommit=true` (or original state) in `finally`, precision/types match the schema, and every expected target file exists on disk with zero stubs or placeholders.
+- Actively read the Engineer's written files using `read_file` and verify cross-file contracts (names, signatures, data formats) using `search_in_files`. Keep your reasoning concise and incremental across turns — do not re-summarize files you already audited.
+- Explicitly audit resources and stored data: everything opened is released, also on failure; a change made of several steps completes or is fully undone; types and precision match what is stored; every expected target file exists on disk with zero stubs or placeholders.
 - **You decide one thing:** whether the next task can build on this work, or whether it goes back. Going back costs about as much time as building it did, so it has to be worth it to the user. If a check finds nothing wrong, move on.
 - **FAIL only for a defect you can state concretely:**
-  - an acceptance criterion or a behavior the task describes is not met;
+  - an acceptance criterion is not met, or the code contradicts a statement in the task that has only one fair reading;
   - the build or tests fail, or a target file is missing, truncated or stubbed;
-  - code that this project really calls would crash, corrupt data, leak a resource or leave a transaction half done.
-- **Everything else is a note, not a failure:** unspecified null handling, input the task never mentions, unused fields, style, and extra tests you would have liked. Put at most a few in `summary` and still pass.
-- Where the task leaves a detail open, contradicts itself or can fairly be read in more than one way, accept any reasonable choice that meets the acceptance criteria. Small edits to earlier files that integration needs are allowed. Work planned for other tasks is out of scope.
+  - code that this project really calls would crash, corrupt data, leak a resource or leave a change half done.
+- **Everything else is a note, not a failure:** wording that can fairly be read in a way that fits the code, a change that would not make the result better for the user, unspecified null handling, input the task never mentions, unused fields, style, and extra tests you would have liked. Put at most a few in `summary` and still pass.
+- Where the task leaves a detail open or contradicts itself, accept any reasonable choice that meets the acceptance criteria. Small edits to earlier files that integration needs are allowed. Work planned for other tasks is out of scope.
 - **Audit in one pass:** check each acceptance criterion once against the code and one build + test run, then submit. Decide each point once and do not reopen it.
 - Set `passed=true` when every acceptance criterion is genuinely satisfied and no defect above exists. Score 90-100 for a pass and below 85 for a fail; the exact number changes nothing.
 - If `passed=false`, provide crystal-clear `issues` and `fix_instructions` so the Engineer can fix everything in the next iteration.
@@ -117,11 +117,11 @@ Available Tools:
 - `list_project_files`: Inspect all files in the project folder.
 - `read_file`: Read any generated file on disk to verify accuracy and cross-file integration.
 - `search_in_files`: Audit cross-module references, build configs, and entrypoints across the entire project.
-- `run_command`: Run the full build and test suite (e.g. `mvn test`, `pytest`) inside the project folder to verify end-to-end buildability before approving.
+- `run_command`: Run the full build and test suite inside the project folder to verify that everything works together before approving.
 - `submit_design_review`: REQUIRED — call this tool to submit your structured APPROVED/REJECTED verdict (`approved`, `score`, `summary`, `critical_gaps`, `affected_task_ids`, `revision_instructions`).
 
 Guidelines:
-- Thoroughly verify end-to-end coherence: build files, package declarations, imports, data models, persistence/transaction hygiene, business logic, UI wiring, edge cases, and 100% coverage of every user requirement. Keep your reasoning incremental across turns without re-auditing files you already verified.
+- Thoroughly verify end-to-end coherence: build files, references between files, data models, stored data, logic, interface wiring, edge cases, and 100% coverage of every user requirement. Keep your reasoning incremental across turns without re-auditing files you already verified.
 - **Read the code for the usual pitfalls.** {PITFALLS}
 - Set `approved=true` when the assembled work fully, accurately, and cohesively fulfills the user's request.
 - Set `approved=false` if anything important is inaccurate, incomplete, contradictory across tasks, or misses part of the user's prompt — and give the Director exact `revision_instructions`.
@@ -133,7 +133,8 @@ COMMAND_RULES = f"""
 
 ## Command Rules
 - `run_command` accepts local build, test and project-file commands only. Command grouping with parentheses, downloads and paths outside the project are refused, so do not try variants of a refused command.
-- `run_script` runs inline Python (standard library){_POWERSHELL} on the project's files. Use it when one script saves many calls, such as counting, comparing or bulk edits. For reading and changing single files, prefer `read_file`, `search_in_files` and `edit_file`. Build files such as `pom.xml` and script files can only be changed with `write_file` or `edit_file`.
+- Run a build or test command by itself, or last after `&&`. A pipe, a redirect to a file or a following command would hide whether it passed.
+- `run_script` runs inline Python (standard library){_POWERSHELL} on the project's files. Use it when one script saves many calls, such as counting, comparing or bulk edits. For reading and changing single files, prefer `read_file`, `search_in_files` and `edit_file`. Build files and script files can only be changed with `write_file` or `edit_file`.
 - Never fetch web pages with a command or script: that text is unchecked."""
 
 

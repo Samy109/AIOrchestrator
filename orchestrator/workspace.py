@@ -42,10 +42,6 @@ _BUILD_DIRS: dict[str, tuple[str, ...]] = {
     "obj": (".csproj", ".fsproj"),
     "dist": ("package.json", "pyproject.toml", "setup.py"),
 }
-_SCRATCH_LOGS = {
-    "tc.log", "t.log", "compile.log", "test.log", "tests.log", "build.log", "mvn.log", "out.log",
-    "err.log", "stderr.log", "stdout.log", "tmp.log", "temp.log", "output.log",
-}
 _MAX_TEXT_BYTES = 2_000_000
 _GUARDS_DIR = Path(__file__).with_name("guards")
 SCRIPT_LANGUAGES = ("python", "powershell") if os.name == "nt" else ("python",)
@@ -670,31 +666,6 @@ class WorkspaceManager:
                         return matches
         return matches
 
-    def _scratch_logs(self) -> dict[str, int]:
-        """Root-level throwaway log names mapped to mtime."""
-        found: dict[str, int] = {}
-        if self.root:
-            for child in self.root.iterdir():
-                if child.name.lower() in _SCRATCH_LOGS and child.is_file():
-                    found[child.name] = child.stat().st_mtime_ns
-        return found
-
-    def _absorb_new_scratch_logs(self, before: dict[str, int]) -> str:
-        """Delete throwaway logs a command just created and return their text, since the redirect hid it
-        from stdout. Files that existed beforehand belong to the user and are never touched."""
-        collected: list[str] = []
-        for name in self._scratch_logs():
-            if name in before:
-                continue
-            path = self._safe_resolve(name)
-            try:
-                text = path.read_bytes().decode("utf-8", errors="replace").replace("\r\n", "\n")
-                path.unlink()
-            except OSError:
-                continue
-            collected.append(f"[contents of {name}, now removed]\n{text}")
-        return "\n".join(collected)
-
     def tree_summary(self, max_files: int = 200, max_chars: int = 12_000) -> str:
         rows: list[str] = []
         used = total = 0
@@ -767,10 +738,7 @@ class WorkspaceManager:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("Run stopped by user")
 
-        logs_before = self._scratch_logs()
         res = await self._run_process(cmd, "", _build_fresh_env(), timeout_sec, max_output_chars, cancel_event)
-        if absorbed := self._absorb_new_scratch_logs(logs_before):
-            res["stdout"] = clip_middle(f"{res['stdout']}\n{absorbed}".strip(), max_output_chars)
         return {"command": cmd, **res}
 
     async def run_script(

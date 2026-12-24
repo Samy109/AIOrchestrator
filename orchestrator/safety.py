@@ -12,6 +12,7 @@ import os
 import re
 import unicodedata
 from pathlib import Path, PureWindowsPath
+from typing import Callable
 from urllib.parse import urlsplit
 
 # ── Outside text coming in ───────────────────────────────────────────────────
@@ -134,7 +135,7 @@ def question_problem(question: str) -> str:
 
 # ── Commands ─────────────────────────────────────────────────────────────────
 
-_BUILD_TOOLS = frozenset(
+BUILD_TOOLS = frozenset(
     "mvn mvnw gradle gradlew ant java javac javap javadoc jar jlink jpackage kotlinc kotlin scalac sbt "
     "npm npx pnpm yarn node tsc vitest jest eslint prettier bun deno "
     "python python3 py pytest pip pip3 uv poetry ruff mypy black tox coverage "
@@ -221,6 +222,20 @@ def mentions(text: str, name: str) -> bool:
     return bool(name) and bool(re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", text, re.IGNORECASE))
 
 
+def hides_result(command: str, is_check: Callable[[str], bool]) -> bool:
+    """True when a build or test command would not pass on its own exit code and output: only its last program sets
+    the exit code of `a | b`, `a & b` or `a || b`, and a redirect sends the output to a file."""
+    start = 0
+    for m in [m for m in _OPERATORS_RE.finditer(command) if m.group(1)] + [None]:
+        segment = command[start : m.start() if m else len(command)]
+        if is_check(segment):
+            to_file = any(not t.startswith("&") and t.lower() not in ("nul", "/dev/null") for t in _REDIRECT_RE.findall(segment))
+            if to_file or (m and m.group(1) != "&&" and command[m.end() :].strip()):
+                return True
+        start = m.end() if m else start
+    return False
+
+
 def command_problem(command: str, root: Path, user_text: str = "") -> str:
     """Why a command is not a local build, test or project-file command, or ''.
 
@@ -298,7 +313,7 @@ def _segment_problem(segment: str, root: Path, user_text: str) -> str:
         return ""
     if program in ("powershell", "pwsh"):
         return "PowerShell does not run here; use run_script with language 'powershell'"
-    if program in _NEVER or (program not in _BUILD_TOOLS and not mentions(user_text, program)):
+    if program in _NEVER or (program not in BUILD_TOOLS and not mentions(user_text, program)):
         return f"'{program[:40]}' is not an allowed build, test or file command"
     if program in _INTERPRETERS:
         module = next((i for i, a in enumerate(args) if a.startswith("-m")), None) if program.startswith("py") else None
@@ -374,7 +389,7 @@ def _decoded(name: str, content: str) -> str:
 def _shadows_tool(path: str) -> bool:
     """A script named after a build tool would run in its place: Windows looks in the current folder first."""
     name = re.split(r"[\\/]", path.strip("\"'"))[-1].lower()
-    return bool(_SCRIPT_RE.search(name)) and name.rsplit(".", 1)[0] in _BUILD_TOOLS | _FILE_TOOLS | {"git"} or name in ("mvnw", "gradlew")
+    return bool(_SCRIPT_RE.search(name)) and name.rsplit(".", 1)[0] in BUILD_TOOLS | _FILE_TOOLS | {"git"} or name in ("mvnw", "gradlew")
 
 
 def write_problem(path: str, content: str, previous: str = "", user_text: str = "") -> str:

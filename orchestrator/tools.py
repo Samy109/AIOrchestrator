@@ -130,7 +130,7 @@ TOOL_RUN_COMMAND: dict[str, Any] = {
         "name": "run_command",
         "description": (
             "Execute a build, compile, lint, or test shell command strictly inside the project folder "
-            "(e.g. 'mvn -q test-compile', 'mvn test', 'pytest', 'python -m unittest'). "
+            "with the tools this project uses. "
             "Uses the host shell shown in Host Environment (cmd.exe on Windows, /bin/sh on POSIX). "
             "Never run whole-drive recursive searches or scan outside the project folder. "
             "Returns exit_code, timed_out, elapsed_sec, stdout, and stderr."
@@ -268,7 +268,7 @@ TOOL_SUBMIT_QA_VERDICT: dict[str, Any] = {
                 "issues": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Concrete defects that make this a FAIL (empty array if passed).",
+                    "description": "Defects that make this a FAIL. Each names the requirement it breaks and what goes wrong for the user (empty array if passed).",
                 },
                 "fix_instructions": {
                     "type": "string",
